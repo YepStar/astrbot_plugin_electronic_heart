@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>电子姬的感情</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="workspace">
+    <header class="page-header">
+      <h1>电子姬的感情</h1>
+      <div class="toolbar"><label for="persona">AstrBot 人格</label><select id="persona" disabled></select><button id="refresh" type="button">刷新状态</button></div>
+    </header>
+
+    <section class="overview" aria-label="总览">
+      <div class="overview-tile focus-tile"><span>此刻心情</span><strong id="overview-mood">—</strong><small id="overview-mode"></small></div>
+      <div class="overview-tile"><span>关系阶段</span><strong id="overview-stage">—</strong><button type="button" class="text-button" data-open-tab="conversation">查看关系设置</button></div>
+      <div class="overview-tile"><span id="overview-activity-label">当前活动</span><strong id="overview-activity">—</strong><small id="overview-activity-detail"></small></div>
+      <div class="overview-tile"><span>运行状态</span><strong id="overview-status">正在读取</strong><small id="overview-context"></small></div>
+    </section>
+
+    <div id="feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+    <div id="workspace-content" hidden>
+      <nav class="tabs" aria-label="人格功能" role="tablist">
+        <button type="button" role="tab" id="tab-heart" aria-controls="pane-heart" data-tab="heart" aria-selected="true">心情与态度</button>
+        <button type="button" role="tab" id="tab-life" aria-controls="pane-life" data-tab="life" aria-selected="false" tabindex="-1">生活安排</button>
+        <button type="button" role="tab" id="tab-conversation" aria-controls="pane-conversation" data-tab="conversation" aria-selected="false" tabindex="-1">私聊与表达</button>
+        <button type="button" role="tab" id="tab-media" aria-controls="pane-media" data-tab="media" aria-selected="false" tabindex="-1">图片与自拍</button>
+        <button type="button" role="tab" id="tab-world" aria-controls="pane-world" data-tab="world" aria-selected="false" tabindex="-1">世界知识与衣柜</button>
+        <button type="button" role="tab" id="tab-statistics" aria-controls="pane-statistics" data-tab="statistics" aria-selected="false" tabindex="-1">运行统计</button>
+        <button type="button" role="tab" id="tab-creative" aria-controls="pane-creative" data-tab="creative" aria-selected="false" tabindex="-1">创作</button>
+        <button type="button" role="tab" id="tab-records" aria-controls="pane-records" data-tab="records" aria-selected="false" tabindex="-1">私密记录</button>
+      </nav>
+
+      <form id="settings-form" novalidate>
+        <section id="pane-heart" class="pane" role="tabpanel" aria-labelledby="tab-heart">
+          <div class="split">
+            <section class="card">
+              <div class="card-head"><h2>九维驱动</h2><span class="legend"><i></i>基础水平</span></div>
+              <ul id="drives" class="drives"></ul>
+            </section>
+            <div class="stack">
+              <section class="card">
+                <div class="card-head"><h2>此刻</h2><span id="heart-updated" class="muted"></span></div>
+                <div id="heart-metrics" class="rings"></div>
+                <div id="blame-context" class="muted" hidden></div>
+                <div id="doubt-reasons" class="compact-list" hidden></div>
+              </section>
+              <section class="card">
+                <h2>念头与约定</h2>
+                <ul id="thoughts" class="compact-list"></ul>
+                <div id="agreements"></div>
+                <div id="recent-thoughts"></div>
+              </section>
+            </div>
+          </div>
+          <section class="card">
+            <div class="card-head"><h2>最近的变化</h2><span class="muted">由私聊互动结算</span></div>
+            <div id="changes"></div>
+          </section>
+          <section class="card">
+            <h2>允许出现的情绪与态度</h2>
+            <p class="muted">关闭某项会约束此人格的情绪表现与回复提示。</p>
+            <div id="expression-editor"></div>
+          </section>
+        </section>
+
+        <section id="pane-life" class="pane" role="tabpanel" aria-labelledby="tab-life" hidden>
+          <section class="card">
+            <div class="card-head schedule-head">
+              <div><h2>今日日程</h2><p id="schedule-subtitle" class="muted"></p></div>
+              <button id="regenerate" type="button" class="primary">重新生成</button>
+            </div>
+            <p id="schedule-notice" class="muted" role="status"></p>
+            <div id="schedule-overview" class="schedule-summary"></div>
+            <div id="schedule-list"></div>
+            <section id="conversation-activity-list" hidden></section>
+            <section id="agenda-unmatched" hidden></section>
+            <section id="agenda-history" hidden></section>
+          </section>
+          <section class="card">
+            <div class="card-head"><div><h2>日程规则</h2><p class="muted">未选日期时每天重复。结束时间早于开始时间时延续至次日。</p></div><button id="add-slot" type="button">添加事项</button></div>
+            <div id="schedule-editor"></div>
+            <div id="life-fields" class="fields"></div>
+          </section>
+          <div id="life-continuity-fields"></div>
+          <div id="life-extra-fields" class="split equal"></div>
+        </section>
+
+        <section id="pane-conversation" class="pane" role="tabpanel" aria-labelledby="tab-conversation" hidden>
+          <section class="card">
+            <h2>此人格的配置</h2>
+            <div id="relationship-editor"></div>
+          </section>
+          <div class="split equal">
+            <section class="card"><h2>主动私聊</h2><dl id="proactive-overview" class="facts"></dl><div id="proactive-fields" class="fields"></div></section>
+            <section class="card"><h2>感情表达与语音</h2><div id="delivery-fields" class="fields"></div></section>
+          </div>
+          <div id="chat-continuity-fields"></div>
+        </section>
+
+        <section id="pane-media" class="pane" role="tabpanel" aria-labelledby="tab-media" hidden>
+          <div id="media-fields" class="split equal"></div>
+        </section>
+
+        <section id="pane-world" class="pane" role="tabpanel" aria-labelledby="tab-world" hidden>
+          <section class="card world-workspace">
+            <div class="world-contents"><h2>世界知识与衣柜</h2><p id="knowledge-summary" class="muted"></p><nav id="world-nav" aria-label="知识目录"></nav></div>
+            <div id="world-fields"></div>
+          </section>
+        </section>
+
+        <footer id="savebar" class="savebar"><span id="draft-status" class="muted"></span><button id="discard" type="button">撤销修改</button><button id="save" class="primary" type="submit">保存配置</button></footer>
+      </form>
+      <section id="pane-statistics" class="pane" role="tabpanel" aria-labelledby="tab-statistics" hidden></section>
+      <section id="pane-creative" class="pane" role="tabpanel" aria-labelledby="tab-creative" hidden></section>
+      <section id="pane-records" class="pane" role="tabpanel" aria-labelledby="tab-records" hidden>
+        <section id="records" class="card diary"></section>
+        <div class="split equal">
+          <section class="card"><div class="card-head"><h2>最近的私聊</h2><span id="turn-source" class="muted"></span></div><div id="turns" class="compact-list"></div></section>
+          <section class="card"><h2>心境报到簿</h2><dl id="injection-log" class="facts"></dl></section>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

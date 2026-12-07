@@ -1,0 +1,18 @@
+name: astrbot_plugin_electronic_heart
+display_name: 冷月系—电子姬的感情
+desc: 冷月系—电子姬的感情。即时情绪、生活安排与私聊表达。
+version: "0.6.0"
+author: YepStar
+repo: https://github.com/YepStar/astrbot_plugin_electronic_heart
+category: ai_context
+tags:
+  - 陪伴
+  - 日程
+  - 创作
+astrbot_version: ">=4.30.3,<5"
+support_platforms:
+  - aiocqhttp
+views:
+  - name: heart
+    target: plugin_page
+    title: "（月）电子姬的感情"

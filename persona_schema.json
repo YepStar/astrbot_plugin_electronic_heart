@@ -1,0 +1,552 @@
+{
+  "scope": {
+    "type": "object",
+    "description": "人格的启用范围",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用此人格的私聊处理",
+        "default": false
+      },
+      "owner_umo": {
+        "type": "string",
+        "description": "主要用户的精确私聊会话 ID",
+        "default": ""
+      }
+    }
+  },
+  "relationship": {
+    "type": "object",
+    "description": "固定关系与主要用户边界",
+    "items": {
+      "stage": {
+        "type": "string",
+        "description": "当前关系阶段",
+        "default": ""
+      },
+      "nickname": {
+        "type": "string",
+        "description": "当前关系允许的称呼",
+        "default": ""
+      },
+      "background": {
+        "type": "text",
+        "description": "当前人格与主要用户的关系背景",
+        "default": ""
+      },
+      "boundaries": {
+        "type": "text",
+        "description": "需要遵守的主要用户边界",
+        "default": ""
+      }
+    }
+  },
+  "life": {
+    "type": "object",
+    "description": "情绪驱动的生活安排",
+    "items": {
+      "schedule": {
+        "type": "text",
+        "description": "日程 JSON，见 README",
+        "default": "[]"
+      },
+      "generate_schedule": {
+        "type": "bool",
+        "description": "生成每日弹性日程",
+        "default": false
+      },
+      "refine_schedule": {
+        "type": "bool",
+        "description": "按当前心境细化时段内的活动",
+        "default": true
+      },
+      "write_private_records": {
+        "type": "bool",
+        "description": "用聊天模型润色有依据的日记和复盘",
+        "default": false
+      }
+    }
+  },
+  "delivery": {
+    "type": "object",
+    "description": "感情表达与语音",
+    "items": {
+      "tts": {
+        "type": "bool",
+        "description": "使用当前会话可用的 TTS 合成台词",
+        "default": true
+      },
+      "tts_provider": {
+        "type": "string",
+        "description": "此人格的语音提供方 ID，留空沿用会话设置",
+        "default": ""
+      },
+      "automatic_voice_rate": {
+        "type": "int",
+        "description": "普通回复自动使用语音的概率（%）",
+        "default": 100,
+        "min": 0,
+        "max": 100
+      },
+      "voice_minimum_gap_seconds": {
+        "type": "int",
+        "description": "两次自动语音的最短间隔（秒）",
+        "default": 0,
+        "min": 0,
+        "max": 86400
+      },
+      "proactive_tts": {
+        "type": "bool",
+        "description": "主动私聊时允许语音",
+        "default": true
+      },
+      "semantic_meme": {
+        "type": "bool",
+        "description": "通过自然意图分析为本轮语义选择表情",
+        "default": false
+      },
+      "implicit_narration": {
+        "type": "bool",
+        "description": "用聊天模型判断未标记的动作和旁白",
+        "default": true
+      }
+    }
+  },
+  "worldbook": {
+    "type": "object",
+    "description": "世界知识",
+    "items": {
+      "character": {
+        "type": "text",
+        "description": "当前人格补充资料",
+        "default": ""
+      },
+      "world": {
+        "type": "text",
+        "description": "世界观与生活背景",
+        "default": ""
+      },
+      "owner": {
+        "type": "text",
+        "description": "主要用户资料（仅限绑定私聊）",
+        "default": ""
+      },
+      "adaptation": {
+        "type": "text",
+        "description": "世界观转写规则",
+        "default": ""
+      },
+      "sources": {
+        "type": "text",
+        "description": "AstrBot 知识库或文档 ID，支持 kb:ID 与 doc:库ID:文档ID",
+        "default": ""
+      }
+    }
+  },
+  "cycle": {
+    "type": "object",
+    "description": "冷月的生理周期模拟",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用当前人格自身的虚拟生理周期",
+        "default": false
+      },
+      "anchor": {
+        "type": "string",
+        "description": "虚拟周期第一天，格式 YYYY-MM-DD",
+        "default": ""
+      },
+      "mention": {
+        "type": "bool",
+        "description": "允许在绑定私聊中自然提及模拟状态",
+        "default": false
+      }
+    }
+  },
+  "proactive": {
+    "type": "object",
+    "description": "主动私聊",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "对允许分享的实际活动启用主动私聊",
+        "default": false
+      },
+      "start_hour": {
+        "type": "int",
+        "description": "允许触达的起始小时（北京时间）",
+        "default": 9
+      },
+      "end_hour": {
+        "type": "int",
+        "description": "允许触达的结束小时（北京时间）",
+        "default": 22
+      },
+      "idle_minutes": {
+        "type": "int",
+        "description": "会话空闲多少分钟后可主动触达（至少 30）",
+        "default": 90
+      },
+      "daily_limit": {
+        "type": "int",
+        "description": "每日主动私聊上限（天气共用）",
+        "default": 1,
+        "min": 1,
+        "max": 50
+      },
+      "minimum_gap": {
+        "type": "int",
+        "description": "两次主动私聊最小间隔（分钟）",
+        "default": 180,
+        "min": 15,
+        "max": 1440
+      },
+      "schedule_candidate": {
+        "type": "bool",
+        "description": "允许从当天日程计划选题",
+        "default": true
+      },
+      "diary_candidate": {
+        "type": "bool",
+        "description": "允许使用已明确登记为可分享的日记片段",
+        "default": true
+      },
+      "open_loop_candidate": {
+        "type": "bool",
+        "description": "允许继续近期未完话题",
+        "default": true
+      },
+      "reminder_candidate": {
+        "type": "bool",
+        "description": "允许使用已设置提醒的到期便笺",
+        "default": true
+      },
+      "persona_motive": {
+        "type": "bool",
+        "description": "先判断人格是否想主动联系（便签和天气提醒除外）",
+        "default": true
+      },
+      "unanswered_start": {
+        "type": "int",
+        "description": "从第几次未回应开始延长间隔",
+        "default": 1,
+        "min": 1,
+        "max": 10
+      },
+      "unanswered_pause_after": {
+        "type": "int",
+        "description": "连续未回应暂停阈值（0 表示不停发）",
+        "default": 20,
+        "min": 0,
+        "max": 50
+      },
+      "unanswered_max_percent": {
+        "type": "int",
+        "description": "最长间隔倍率（百分比）",
+        "default": 220,
+        "min": 100,
+        "max": 800
+      }
+    }
+  },
+  "media": {
+    "type": "object",
+    "description": "私聊图片理解与自拍",
+    "items": {
+      "understand_images": {
+        "type": "bool",
+        "description": "读取当前私聊的图片",
+        "default": false
+      },
+      "include_forwarded": {
+        "type": "bool",
+        "description": "读取引用与合并转发",
+        "default": false
+      },
+      "image_limit": {
+        "type": "int",
+        "description": "每轮发送给视觉模型的图片上限（最多 8）",
+        "default": 4
+      },
+      "timeout_seconds": {
+        "type": "int",
+        "description": "视觉识别等待秒数",
+        "default": 35
+      },
+      "vision_provider": {
+        "type": "string",
+        "description": "视觉 Provider ID，留空使用当前聊天 Provider",
+        "default": ""
+      },
+      "selfie": {
+        "type": "bool",
+        "description": "用户主动请求时允许生成自拍",
+        "default": false
+      },
+      "selfie_scene": {
+        "type": "text",
+        "description": "自拍默认场景",
+        "default": ""
+      },
+      "reference_path": {
+        "type": "string",
+        "description": "允许用于当前人格自拍的参考图路径（容器内路径）",
+        "default": ""
+      },
+      "wardrobe_tendency": {
+        "type": "text",
+        "description": "穿衣偏好",
+        "default": ""
+      },
+      "wardrobe_items": {
+        "type": "text",
+        "description": "人格衣柜单品 JSON",
+        "default": "[]"
+      },
+      "wardrobe_outfits": {
+        "type": "text",
+        "description": "人格衣柜套装 JSON",
+        "default": "[]"
+      },
+      "reference_catalog": {
+        "type": "text",
+        "description": "人格参考图库 JSON",
+        "default": "[]"
+      },
+      "use_image_extension_library": {
+        "type": "bool",
+        "description": "允许生图扩展的共享图库优先",
+        "default": false
+      },
+      "wardrobe_asset_map": {
+        "type": "text",
+        "description": "此人格的衣柜素材索引 JSON",
+        "default": "{}"
+      }
+    }
+  },
+  "weather": {
+    "type": "object",
+    "description": "所在地区与天气提醒",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "读取公开天气",
+        "default": false
+      },
+      "city": {
+        "type": "string",
+        "description": "国内城市名称，例如无锡市",
+        "default": ""
+      },
+      "region": {
+        "type": "string",
+        "description": "校验返回的省份，例如江苏省（可留空）",
+        "default": ""
+      },
+      "adcode": {
+        "type": "string",
+        "description": "六位行政区划代码，优先于城市名，例如无锡市 320200（可留空）",
+        "default": ""
+      },
+      "reminders": {
+        "type": "bool",
+        "description": "在触达时段允许主动发送天气提醒",
+        "default": false
+      },
+      "remind_rain": {
+        "type": "bool",
+        "description": "提醒降雨",
+        "default": true
+      },
+      "remind_cold": {
+        "type": "bool",
+        "description": "提醒明显降温",
+        "default": true
+      },
+      "rain_probability": {
+        "type": "int",
+        "description": "未来 6 小时提醒的最低降雨概率（%）",
+        "default": 60,
+        "min": 0,
+        "max": 100
+      },
+      "cold_drop": {
+        "type": "int",
+        "description": "未来 12 小时提醒的最低降温幅度（℃）",
+        "default": 6,
+        "min": 1,
+        "max": 30
+      }
+    }
+  },
+  "continuity": {
+    "type": "object",
+    "description": "生活连续性与私聊习惯",
+    "items": {
+      "dreams": {
+        "type": "bool",
+        "description": "生成梦境与余韵",
+        "default": false
+      },
+      "yesterday": {
+        "type": "bool",
+        "description": "总结昨日对话",
+        "default": false
+      },
+      "story": {
+        "type": "bool",
+        "description": "生成生活剧情与可分享计划",
+        "default": false
+      },
+      "meals": {
+        "type": "bool",
+        "description": "记录虚拟用餐与饥饿状态",
+        "default": false
+      },
+      "diagnostic_review": {
+        "type": "bool",
+        "description": "生成每日诊断复盘",
+        "default": false
+      },
+      "semantic_review": {
+        "type": "bool",
+        "description": "复核疑似同义复读",
+        "default": false
+      },
+      "expression_learning": {
+        "type": "bool",
+        "description": "从已送达对话学习表达",
+        "default": false
+      },
+      "debounce": {
+        "type": "bool",
+        "description": "合并连续短消息",
+        "default": false
+      },
+      "voice_translation": {
+        "type": "bool",
+        "description": "外语语音附中文译文",
+        "default": false
+      },
+      "debounce_ms": {
+        "type": "int",
+        "description": "短消息等待间隔（毫秒）",
+        "default": 2500,
+        "min": 200,
+        "max": 5000
+      },
+      "debounce_max_ms": {
+        "type": "int",
+        "description": "单批最长等待（毫秒）",
+        "default": 8000,
+        "min": 500,
+        "max": 12000
+      },
+      "debounce_limit": {
+        "type": "int",
+        "description": "单批最多消息数",
+        "default": 6,
+        "min": 2,
+        "max": 12
+      },
+      "meal_care": {
+        "type": "bool",
+        "description": "在午餐或晚餐时段关心主要用户（每天最多一次）",
+        "default": true
+      },
+      "meal_feedback": {
+        "type": "bool",
+        "description": "承接主要用户的用餐反馈和给角色的饮食提议",
+        "default": true
+      },
+      "conversation_receipts": {
+        "type": "bool",
+        "description": "持续私聊形成已发生的活动回执",
+        "default": true
+      },
+      "diary_derivatives": {
+        "type": "bool",
+        "description": "从新日记提取梦境意象和跨天线索",
+        "default": true
+      }
+    }
+  },
+  "creative": {
+    "type": "object",
+    "description": "创作",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用此人格的创作",
+        "default": false
+      },
+      "inspiration_percent": {
+        "type": "int",
+        "description": "自动产生灵感",
+        "default": 50,
+        "min": 0,
+        "max": 100
+      },
+      "share_percent": {
+        "type": "int",
+        "description": "自动分享",
+        "default": 10,
+        "min": 0,
+        "max": 100
+      },
+      "active_limit": {
+        "type": "int",
+        "description": "同时进行的作品上限",
+        "default": 2,
+        "min": 1,
+        "max": 10
+      },
+      "session_chars": {
+        "type": "int",
+        "description": "每轮续写目标字数",
+        "default": 350,
+        "min": 120,
+        "max": 1200
+      },
+      "idle_minutes": {
+        "type": "int",
+        "description": "自动创作前空闲时间（分钟）",
+        "default": 30,
+        "min": 10,
+        "max": 360
+      },
+      "style": {
+        "type": "string",
+        "description": "创作风格",
+        "default": "自然"
+      },
+      "direction": {
+        "type": "text",
+        "description": "创作方向",
+        "default": ""
+      },
+      "provider": {
+        "type": "string",
+        "description": "创作模型",
+        "default": ""
+      },
+      "outline_provider": {
+        "type": "string",
+        "description": "大纲模型",
+        "default": ""
+      },
+      "review_provider": {
+        "type": "string",
+        "description": "审校模型",
+        "default": ""
+      },
+      "auto_cover": {
+        "type": "bool",
+        "description": "为合适的作品自动生成封面",
+        "default": false
+      }
+    }
+  }
+}
