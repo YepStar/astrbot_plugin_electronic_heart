@@ -11,6 +11,20 @@ USER_REFERENCE = re.compile(r"(?<!其)他(?!们|人|方)")
 PRIVATE_TAG = re.compile(r"</?(?:pc_tts|tts|voice)(?:\s[^<>]*)?>", re.IGNORECASE)
 
 
+def replace_reply_text(chain, plain, original, revised):
+    """Replace the complete text block while keeping surrounding media in order."""
+    indices = [index for index, part in enumerate(chain) if isinstance(part, plain)]
+    if not indices:
+        return None
+    start, end = indices[0], indices[-1] + 1
+    if end - start != len(indices):
+        return None
+    texts = [chain[index].text for index in indices]
+    if original.strip() not in ("".join(texts).strip(), "\n".join(texts).strip()):
+        return None
+    return [*chain[:start], plain(revised), *chain[end:]]
+
+
 def segments(text, now):
     result = []
     for line in PRIVATE_TAG.sub("", text).splitlines():

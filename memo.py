@@ -4,11 +4,28 @@ from __future__ import annotations
 from calendar import monthrange
 from datetime import datetime, timedelta
 import math
+import re
 from uuid import uuid4
 
 from .emotion import BEIJING
+from .temporal import spoken_clock
 
 REPEATS = {"none", "daily", "weekly", "monthly", "yearly"}
+REMOTE_LOCATION = re.compile(r"(?:在)?你(?:的)?[那这][里边儿](?:的|[，,、]\s*)?|^那[里边儿][，,、]?\s*")
+REMINDER_CLOCK = re.compile(
+    r"(?<![0-9A-Za-z:/])(?:(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)\s*)?"
+    r"([01]?[0-9]|2[0-3])[:：]([0-5][0-9])(?![0-9A-Za-z:/])"
+)
+
+
+def reminder_message(title, settings):
+    if settings.get("cohabiting_reminders", True):
+        title = REMOTE_LOCATION.sub("", title).strip()
+    if settings.get("spoken_time", True):
+        title = REMINDER_CLOCK.sub(
+            lambda token: spoken_clock(int(token[2]), int(token[3]), token[1]), title,
+        )
+    return "便签提醒：" + (title or "有一条便签到期了")
 
 
 def notes(profile):

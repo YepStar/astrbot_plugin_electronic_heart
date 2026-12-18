@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from .emotion import BEIJING
+from .temporal import spoken_clock
 
 WEATHER_URL = "https://uapis.cn/api/v1/misc/weather"
 SOURCE = "UAPI"
@@ -87,10 +88,29 @@ def decode(payload, settings, now):
     }
 
 
+def _forecast_time(hour, now, *, spoken, include_day=False):
+    local_now = now.astimezone(hour.tzinfo)
+    tomorrow = hour.date() > local_now.date()
+    if not spoken:
+        day = ("明天" if tomorrow else "今天") if include_day else ""
+        return f"{day}{hour:%H:%M}前后"
+    remaining = hour - local_now
+    if remaining <= timedelta(minutes=30):
+        return "马上"
+    if not tomorrow:
+        hours = round(remaining / timedelta(hours=1))
+        if 1 <= hours <= 3 and abs(remaining - timedelta(hours=hours)) <= timedelta(minutes=10):
+            return f"{'一两三'[hours - 1]}小时后"
+    return ("明天" if tomorrow else "") + spoken_clock(hour.hour, hour.minute) + "前后"
+
+
 def alerts(snapshot, now, settings):
     if not snapshot:
         return []
     entries = []
+    cohabiting = settings.get("cohabiting_reminders", True)
+    spoken = settings.get("spoken_time", True)
+    forecast_prefix = "" if cohabiting else "我看天气预报，"
     temp = snapshot["temperature"]
     local = datetime.fromisoformat(snapshot["time"]).tzinfo
     day = now.astimezone(local).date().isoformat()
@@ -100,18 +120,25 @@ def alerts(snapshot, now, settings):
                          and row[3] >= 0.1), None)
     if settings.get("remind_rain", True):
         if snapshot["wet_now"]:
-            entries.append((f"{day}:rain", "我看天气那边正在下雨，出门的话记得带伞呀～"))
+            where = "外面" if cohabiting else "我看天气那边"
+            entries.append((f"{day}:rain", f"{where}正在下雨，出门的话记得带伞呀～"))
         elif forecast_rain:
             hour, _, probability, _ = forecast_rain
-            entries.append((f"{day}:rain", f"我看天气预报，{hour:%H:%M}前后下雨的概率有{probability:.0f}%，出门记得带把伞呀～"))
+            when = _forecast_time(hour, now, spoken=spoken)
+            if cohabiting:
+                lead = "外面可能马上就要下雨了" if when == "马上" else f"{when}可能会下雨"
+                message = f"{lead}（概率{probability:.0f}%），出门记得带把伞呀～"
+            else:
+                message = f"{forecast_prefix}{when}下雨的概率有{probability:.0f}%，出门记得带把伞呀～"
+            entries.append((f"{day}:rain", message))
     if settings.get("remind_cold", True):
         temperatures = [row for row in future if row[1] is not None]
         if temperatures:
             hour, low, _, _ = min(temperatures, key=lambda row: row[1])
             drop = temp - low
             if drop >= settings.get("cold_drop", 6):
-                when = "明天" if hour.date() > now.astimezone(hour.tzinfo).date() else "今天"
-                entries.append((f"{day}:cold", f"我看天气预报，{when}{hour:%H:%M}前后可能降到{low:.0f}℃，比现在低约{drop:.0f}℃。出门多穿一件呀～"))
+                when = _forecast_time(hour, now, spoken=spoken, include_day=True)
+                entries.append((f"{day}:cold", f"{forecast_prefix}{when}可能降到{low:.0f}℃，比现在低约{drop:.0f}℃。出门多穿一件呀～"))
     return entries
 
 

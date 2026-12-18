@@ -24,10 +24,19 @@ def _selected_sources(raw: str):
 
 def knowledge_context(root: Path, sources: str, query: str):
     """Local, read-only access to explicitly selected AstrBot knowledge."""
+    query = str(query)[:500].casefold()
+    terms = set(re.findall(r"[a-z0-9]{2,}", query))
+    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", query):
+        if len(phrase) == 2 and query.strip() == phrase:
+            terms.add(phrase)
+        else:
+            terms.update(phrase[i:i + 3] for i in range(len(phrase) - 2))
+    if not terms:
+        return ""
     chunks = []
     for kb_id, documents in _selected_sources(sources).items():
-        path = root / kb_id / "doc.db"
-        if not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+        path = (root / kb_id / "doc.db").resolve()
+        if not path.is_relative_to(root.resolve()) or not path.is_file():
             continue
         try:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
@@ -48,11 +57,9 @@ def knowledge_context(root: Path, sources: str, query: str):
                         chunks.append(body.strip())
         except (sqlite3.Error, ValueError):
             continue
-    query = str(query)[:500].casefold()
-    terms = set(re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]+", query))
-    terms.update(query[i:i+2] for i in range(len(query)-1) if re.fullmatch(r"[\u4e00-\u9fff]{2}", query[i:i+2]))
-    ranked = sorted(dict.fromkeys(chunks), key=lambda body: -sum(term in body.casefold() for term in terms))
-    return "\n".join(ranked[:5])[:2000]
+    ranked = [(sum(term in body.casefold() for term in terms), body) for body in dict.fromkeys(chunks)]
+    ranked.sort(key=lambda item: -item[0])
+    return "\n".join(body for score, body in ranked[:5] if score)[:2000]
 
 
 def world_context(config: dict, knowledge: str):

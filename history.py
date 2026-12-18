@@ -3,12 +3,56 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 
 from .emotion import BEIJING
+
+
+def delivered_reply_key(text):
+    return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()
+
+
+def align_delivered_replies(history, receipts, cid):
+    """Use confirmed delivery text for uniquely matched drafts in this conversation."""
+    by_key = {(row["user"], row["draft"]): row["sent"] for row in receipts if row["cid"] == cid}
+    if not by_key or not isinstance(history, list):
+        return history
+    matches = {}
+    user = ""
+    for index, message in enumerate(history):
+        if not isinstance(message, dict):
+            continue
+        role, parts = message.get("role"), message.get("content")
+        if role == "user":
+            if isinstance(parts, list):
+                texts = [part.get("text") or "" for part in parts if isinstance(part, dict)
+                         and part.get("type") in {"text", "input_text"} and not part.get("_no_save")]
+                if message.get("_turn_continuation"):
+                    parts = "\n".join(t.strip() for t in texts if not t.lstrip().startswith("<system_reminder>"))
+                else:
+                    parts = next(iter(texts), "")
+            user = delivered_reply_key(parts) if isinstance(parts, str) else ""
+            continue
+        if role != "assistant" or message.get("tool_calls") or not user:
+            continue
+        if isinstance(parts, list):
+            if any(not isinstance(part, dict) or part.get("type") not in {"text", "think"} for part in parts):
+                continue
+            parts = "\n".join(part.get("text") or "" for part in parts if part.get("type") == "text")
+        if isinstance(parts, str) and (key := (user, delivered_reply_key(parts))) in by_key:
+            matches.setdefault(key, []).append(index)
+    if not matches:
+        return history
+    result = history.copy()
+    for key, indices in matches.items():
+        if len(indices) == 1:
+            index = indices[0]
+            result[index] = {**history[index], "content": by_key[key]}
+    return result
 
 
 def message_hash(message):

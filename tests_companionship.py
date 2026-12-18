@@ -7,9 +7,10 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace as NS
 
 from .candidates import propose
-from .companionship import Companionship, advance_meals, foreign_dialogue, life_hint, normalize, review_reply
+from .companionship import Companionship, advance_meals, foreign_dialogue, life_hint, normalize
+from .dialogue import resolve, risks, approve
 from .debounce import TextDebounce
-from .delivery import render
+from .delivery import render, replace_reply_text
 from .emotion import BEIJING
 from .memo import change, notes, reminder_delivered
 from .runtime import eligible_source, parse_object
@@ -33,15 +34,22 @@ class CompanionshipTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_review_only_changes_risky_reply_and_keeps_numbers(self):
         async def generate(system, payload, **kwargs):
-            self.assertIn("previous", payload)
-            return {"repeated": True, "replacement": "那就按你说的 15 分钟来。", "reason": "已用话头"}
-        host = NS(generate_json=generate)
-        previous = ["周末走着瞧，我会等你回来再慢慢聊。"]
+            self.assertIn("dialogue", payload)
+            return {"reject": True} if "draft" in payload else {"text": "那就按你说的 15 分钟来。"}
+        host = NS(generate_json=generate, config={"continuity":{"semantic_review":True}})
+        rows = [{"role":"assistant", "content":"周末走着瞧，我会等你回来再慢慢聊。"}]
         draft = "周末走着瞧，我会等你回来再慢慢聊，间隔 15 分钟。"
-        changed, record = await review_reply(host, "间隔改成 15 分钟", draft, previous)
+        changed, record = await approve(host, resolve("间隔改成 15 分钟", rows, {}), draft, {}, 0)
         self.assertIn("15", changed)
         self.assertEqual(record["status"], "已改写")
-        self.assertEqual(await review_reply(host, "重复一遍", draft, previous), (draft, None))
+        self.assertEqual(await approve(host, resolve("重复一遍", rows, {}), draft, {}, 0), (draft, None))
+
+    async def test_reviewer_checks_rephrased_old_clause_when_new_plan_was_ignored(self):
+        prior = "要是真下雪，你路上一定要注意保暖，羽绒服拉链拉好呀。"
+        draft = "我赶紧又去查了下实时天气。要是真遇上暴雪，你路上可得把羽绒服拉链拉好，到了酒店记得跟我说一声呀。"
+        inbound = "不啦，还在赶火车，打算看看小说"
+        turn = resolve(inbound, [{"role":"assistant", "content":prior}], {})
+        self.assertIn("疑似复述", risks(turn, draft, {}, 0))
 
     async def test_voice_translation_only_follows_successful_audio(self):
         async def voice(text):
@@ -58,6 +66,32 @@ class CompanionshipTests(unittest.IsolatedAsyncioTestCase):
         delivered = await render("I will wait for you.\n另一个段落", at, lambda text: ("plain", text),
                                  lambda path, text: ("voice", text), voice, translate)
         self.assertEqual(delivered, [("voice", "I will wait for you."), ("plain", "我会等你。"), ("plain", "另一个段落")])
+
+    async def test_confirmed_offer_cannot_repeat_on_failure(self):
+        async def unavailable(*args, **kwargs):
+            raise TimeoutError
+        draft = "要不要给你煮碗热汤面？"
+        turn = resolve("好呀", [{"role":"assistant","content":draft}], {})
+        result, record = await approve(NS(generate_json=unavailable), turn, draft, {}, 0)
+        self.assertEqual(result, "")
+        self.assertEqual(record["status"], "未发送")
+
+    def test_rewrite_replaces_prebuilt_text_without_dropping_media(self):
+        class Plain:
+            def __init__(self, text):
+                self.text = text
+
+        image = object()
+        draft = "旧动作\n旧台词"
+        revised = "承接确认后的新台词"
+        chain = [Plain("旧动作"), Plain("旧台词"), image]
+        updated = replace_reply_text(chain, Plain, draft, revised)
+        self.assertEqual(updated[0].text, revised)
+        self.assertIs(updated[1], image)
+        self.assertEqual(len(updated), 2)
+        self.assertIsNone(replace_reply_text(updated, Plain, draft, revised))
+        self.assertIsNone(replace_reply_text([Plain("其他回复"), image], Plain, draft, revised))
+        self.assertIsNone(replace_reply_text([chain[0], image, chain[1]], Plain, draft, revised))
 
     async def test_daily_runtime_uses_dated_evidence_and_scoped_story_candidate(self):
         now = datetime(2026, 12, 7, 10, tzinfo=BEIJING)

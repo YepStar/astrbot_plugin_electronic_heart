@@ -20,6 +20,18 @@ OFFER = re.compile(r"^(?:我)?(?:给你|为你)(?:刚|已经)?(?:做了|煮了|�
 SUGGEST = re.compile(r"^(?:你(?:可以|先|要不|不如|记得)|建议你|给你推荐)(?:去)?(?:吃|尝|喝)(.{1,28})$")
 FOOD_ITEM = re.compile(r"饭|粥|火锅|饺|馄饨|面|馒头|米粉|烧烤|包子|汤|菜|肉|鸡|鱼|豆|蛋|奶|果|面包|茶|咖啡|披萨|汉堡|糕|便当|外卖|三明治|零食|甜品|薯|牛排|寿司|春卷|吃的|喝的")
 UNSAFE_FOOD = re.compile(r"不吃|还有|还没|待会|等会|以后|再说|不知道|可能|好像|以为|^药|^维生素|闭门羹|个亏|苦头|吗$")
+MEAL_DETAILS = re.compile(r"^(?:我)?(?:刚刚|刚|已经)?(?:点|吃)(?:的是|的|了)(.{2,75})$")
+NOT_A_DISH_LIST = re.compile(r"[？?：:\n]|卖完|售罄|没点|没吃|想点|想吃|没上|退了|不要|不好吃|太难吃")
+
+
+def described_dishes(text):
+    detail = MEAL_DETAILS.fullmatch(text.strip().rstrip("。！!"))
+    if not detail or NOT_A_DISH_LIST.search(detail[1]):
+        return []
+    dishes = [part.strip().removeprefix("还有").strip() for part in re.split(r"[，,、]", detail[1])]
+    if not 1 <= len(dishes) <= 5 or not all(re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9· ]{2,20}", dish) for dish in dishes):
+        return []
+    return dishes if any(FOOD_ITEM.search(dish) for dish in dishes) else []
 
 
 def window_at(now):

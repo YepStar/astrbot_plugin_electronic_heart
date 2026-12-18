@@ -12,17 +12,19 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 from .candidates import propose
-from .continuity import conversation_hint, keep_scene, keep_turn, life_summary, note_user_intent
+from .dialogue import resolve, risks, LIFE, STYLE
+from .continuity import stale_status_reply, keep_scene, keep_turn, life_summary, note_user_intent
 from .expression import LABELS, disabled, project
 from .activity import active_activity, close_day, observe_activity
 from .cycle import phase_at, with_cycle
 from .delivery import render, segments
 from .emotion import BEIJING, Emotion
-from .history import native_timestamps
+from .history import align_delivered_replies, delivered_reply_key, native_timestamps
 from .knowledge import knowledge_context
 from .profiles import Profiles, defaults
 from .life import choose_activity, validate_plan
 from .media import read_media
+from .memo import reminder_message
 from .migrate import prepare
 from .runtime import Runtime, day_plan, eligible_source, fallback_plan, flexible_plan, free_windows
 from .temporal import routine_exception
@@ -68,12 +70,102 @@ class ElectronicHeartTests(unittest.TestCase):
         self.assertIn("活动回执", life_summary(profile))
         keep_turn(profile, "user", "我补一句", now.timestamp()-10)
         keep_turn(profile, "assistant", "我刚听完这首歌。", now.timestamp()-5)
-        hint = conversation_hint(profile, now.timestamp(), "还有一件事", [])
-        self.assertIn("我补一句", hint)
-        self.assertIn("我刚听完这首歌。", hint)
+        self.assertEqual([t["text"] for t in profile["turn_context"]], ["我补一句","我刚听完这首歌。"])
         note_user_intent(profile, "我们约好下次一起聊那本书。", now.timestamp())
         note_user_intent(profile, "我们约好再看一本书？", now.timestamp())
         self.assertEqual(len(profile["open_loops"]), 1)
+
+    def test_conversation_hint_uses_latest_native_share_over_local_reply(self):
+        now = datetime(2026, 12, 14, 0, 10, tzinfo=BEIJING).timestamp()
+        profile = {}
+        old_reply = "DOTA2 迷乱奇境是挺难的，要不要我帮你看出装？"
+        keep_turn(profile, "assistant", old_reply, now - 36000)
+        share = "这篇支线攻略写得挺清楚。\n《影之刃零》三面混沌攻略\nhttps://www.xiaoheihe.cn/app/bbs/link/199276828"
+        recent = [
+            {"role": "assistant", "content": old_reply},
+            {"role": "assistant", "content": share},
+            {"role": "user", "content": "嘿嘿，我早就全成就啦"},
+        ]
+        self.assertEqual(resolve(recent[-1]["content"], recent[:-1], {}).focus, share)
+        recent.append({"role": "assistant", "content": "要不要喝杯水？"})
+        self.assertEqual(resolve("好呀", recent, {}).focus, "要不要喝杯水？")
+
+    def test_exact_recent_duplicate_requires_regeneration(self):
+        profile = {}
+        draft = "「听到你的回答放下心来，顺手把桌上的书签夹好」\n那就好。下午工作要是觉得累，记得抽空站起来活动一下颈椎呀。"
+        new_input = "吃的韭菜鸡蛋粉丝馅饺子，还有糖醋排骨"
+        keep_turn(profile, "user", "吃了", 100)
+        keep_turn(profile, "assistant", draft, 117)
+        keep_turn(profile, "user", new_input, 119)
+        rows = [{"role": "assistant", "content": draft}]
+        self.assertIn("原文重放", risks(resolve(new_input, rows, {}), draft.replace("\n", ""), profile, 136))
+        self.assertFalse(risks(resolve("请再说一遍", rows, {}), draft, profile, 136))
+
+    def test_scene_background_requires_activity_question(self):
+        self.assertNotRegex("鸡翅煲味道一般", LIFE)
+        self.assertRegex("你本来在看什么书？", LIFE)
+        self.assertIn("省略", STYLE)
+
+    def test_new_food_details_block_previous_reply(self):
+        draft = "太可惜啦。换个别的热汤吧，点个蹄花汤或者牛肉锅也一样暖和呀。"
+        profile = {}
+        keep_turn(profile, "user", "排骨藕汤卖完了", 100)
+        keep_turn(profile, "assistant", draft, 120)
+        dishes = "点的酸菜豆腐烧鮰鱼，干煸藕丝，蒜薹炒腊肉"
+        turn = resolve(dishes, [{"role":"assistant","content":draft}], {})
+        self.assertIn("原文重放", risks(turn, draft, profile, 210))
+        self.assertFalse(risks(turn, "干煸藕丝尝起来怎么样？", profile, 210))
+
+    def test_replayed_advice_cannot_displace_new_plan_hours_later(self):
+        prior = ("「拿着手机又重新帮你核对了一下天气」\n"
+                 "真的假的？那我可得再确认一下……要是真下雪，你路上一定要注意保暖，羽绒服拉链拉好呀。")
+        draft = ("本来正打算坐在桌前看会儿书的，看你这么说，我赶紧又去查了下实时天气。\n"
+                 "「看着你发来的消息忍不住笑出声，拿着手机又仔细看了一眼天气软件」\n"
+                 "要是真遇上暴雪，你路上可得把羽绒服拉链拉好，到了酒店记得跟我说一声呀。")
+        inbound = "不啦，还在赶火车，打算看看小说"
+        profile = {}
+        keep_turn(profile, "user", "怎么我看是暴雪", 100)
+        keep_turn(profile, "assistant", prior, 110)
+        turn = resolve(inbound, [{"role":"assistant","content":prior}], {})
+        self.assertIn("疑似复述", risks(turn, draft, profile, 16670))
+        self.assertFalse(risks(turn, "那就看一会儿小说吧。", profile, 16670))
+
+    def test_current_user_status_supersedes_old_scene_without_literal_replay(self):
+        profile = {}
+        keep_turn(profile, "user", "不啦，还在赶火车，打算看看小说", 100)
+        keep_turn(profile, "assistant", "要是真遇上暴雪，路上要注意保暖。", 120)
+        keep_turn(profile, "assistant", "晚上准备吃什么呀？", 24_100)
+        incoming = "不清楚，还在上班呢。今天出差没法准点下班"
+        draft = "既然你在火车上消磨时间，那我也陪你聊会儿天吧。\n在看什么类型的小说呀？"
+        self.assertTrue(stale_status_reply(profile, incoming, draft, 24400))
+        self.assertTrue(stale_status_reply(profile, incoming, "知道你还在上班。既然你在火车上，先眯一会儿。", 24400))
+        valid = "还在上班呀，出差遇上加班真辛苦。早上赶火车也够折腾的。"
+        self.assertFalse(stale_status_reply(profile, incoming, valid, 24400))
+
+    def test_current_status_guard_uses_user_evidence_across_topics(self):
+        profile = {}
+        keep_turn(profile, "user", "我现在在医院陪妈妈", 100)
+        keep_turn(profile, "assistant", "今天辛苦你了。", 200)
+        now = 2_000
+        incoming = "我已经回家啦。"
+        self.assertTrue(stale_status_reply(profile, incoming, "既然你在医院，到了医院记得排队。", now))
+        self.assertFalse(stale_status_reply(profile, incoming, "到家啦，先坐会儿吧。", now))
+
+    def test_confirmed_rewrite_replaces_only_its_archived_draft_in_context(self):
+        draft = "路上要记得把羽绒服拉链拉好。"
+        sent = "嗯，听到了，你打算看看小说。"
+        user = "不啦，还在赶火车，打算看看小说"
+        draft_entry = {"role": "assistant", "content": [{"type": "think", "think": "草稿推理"}, {"type": "text", "text": draft}]}
+        older = [{"role": "user", "content": "今天会下雪吗？"}, draft_entry]
+        turn = [{"role": "user", "content": [{"type": "text", "text": user}]}, draft_entry]
+        share = {"role": "assistant", "content": "《影之刃零》攻略\nhttps://www.xiaoheihe.cn/app/bbs/link/199276828"}
+        receipts = [{"cid": "one", "user": delivered_reply_key(user), "draft": delivered_reply_key(draft), "sent": sent}]
+        history = [*older, *turn, share]
+        patched = align_delivered_replies(history, receipts, "one")
+        self.assertEqual(patched, [*older, turn[0], {"role": "assistant", "content": sent}, share])
+        self.assertIs(history[-2], draft_entry)
+        self.assertEqual(align_delivered_replies(history, receipts, "other"), history)
+        self.assertEqual(align_delivered_replies(turn * 2, receipts, "one"), turn * 2)
 
     def test_proactive_uses_share_seed_and_detects_due_reminder(self):
         now = datetime(2026, 12, 7, 12, tzinfo=BEIJING)
@@ -146,9 +238,11 @@ class ElectronicHeartTests(unittest.TestCase):
                 db.execute("CREATE TABLE documents (id INTEGER, text TEXT, metadata TEXT)")
                 db.executemany("INSERT INTO documents VALUES (?, ?, ?)", [
                     (1, "冷月资料", json.dumps({"kb_doc_id": "one"})),
-                    (2, "其他资料", json.dumps({"kb_doc_id": "two"})),
+                    (2, "进化心理学资料，感觉味道与基因。", json.dumps({"kb_doc_id": "two"})),
                 ])
             self.assertEqual(knowledge_context(root, "doc:demo:one", "冷月"), "冷月资料")
+            self.assertIn("进化心理学", knowledge_context(root, "kb:demo", "想聊聊进化心理学"))
+            self.assertEqual(knowledge_context(root, "kb:demo", "胖哥俩的鸡翅煲"), "")
             self.assertEqual(knowledge_context(root, "kb:../demo", "冷月"), "")
 
     def test_activity_records_and_private_review_are_idempotent(self):
@@ -308,6 +402,41 @@ class ElectronicHeartTests(unittest.TestCase):
                 decode(payload, invalid, now)
         with self.assertRaises(ValueError):
             decode(payload, settings, now + timedelta(hours=3))
+
+    def test_reminder_wording_defaults_and_independent_switches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profiles = Profiles(Path(directory) / "profiles.json")
+            self.assertTrue(profiles.get("旧人格")["weather"]["cohabiting_reminders"])
+            self.assertTrue(profiles.get("旧人格")["weather"]["spoken_time"])
+            settings = profiles.get("旧人格")
+            settings["weather"].update(cohabiting_reminders=False, spoken_time=False)
+            profiles.save("旧人格", settings)
+            self.assertEqual(Profiles(profiles.path).get("旧人格")["weather"], settings["weather"])
+        title = "你那边下午14:05开会，明天07:30取件"
+        self.assertEqual(reminder_message(title, {}), "便签提醒：下午两点零五分开会，明天早上七点半取件")
+        self.assertEqual(reminder_message(title, {"cohabiting_reminders": False}),
+                         "便签提醒：你那边下午两点零五分开会，明天早上七点半取件")
+        self.assertEqual(reminder_message(title, {"spoken_time": False}), "便签提醒：下午14:05开会，明天07:30取件")
+
+    def test_weather_reminder_clock_handles_imminent_relative_and_tomorrow(self):
+        now = datetime(2026, 12, 7, 10, 0, tzinfo=BEIJING)
+        snapshot = {"time": now.isoformat(), "temperature": 20, "wet_now": False, "future": []}
+
+        def rain(at, settings=None):
+            snapshot["future"] = [(at, 20, 80, 0.5)]
+            return alerts(snapshot, now, settings or {})[0][1]
+
+        self.assertIn("下午两点前后可能会下雨", rain(now.replace(hour=14)))
+        self.assertIn("下午两点二十分", rain(now.replace(hour=14, minute=20)))
+        self.assertIn("两小时后可能会下雨", rain(now.replace(hour=12)))
+        self.assertIn("外面可能马上就要下雨", rain(now.replace(minute=20)))
+        self.assertIn("12:00前后", rain(now.replace(hour=12), {"spoken_time": False}))
+        snapshot["wet_now"] = True
+        self.assertIn("外面正在下雨", alerts(snapshot, now, {})[0][1])
+        self.assertIn("那边正在下雨", alerts(snapshot, now, {"cohabiting_reminders": False})[0][1])
+        now = now.replace(hour=22)
+        snapshot["future"] = [(now + timedelta(hours=9), 11, 0, 0)]
+        self.assertIn("明天早上七点前后可能降到11℃", alerts(snapshot, now, {})[1][1])
 
     def test_weather_cache_and_city_scope(self):
         requests = []

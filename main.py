@@ -8,31 +8,37 @@ import math
 import re
 import json
 import random
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from secrets import compare_digest, token_urlsafe
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.api.message_components import Image, Plain, Record
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import AssistantMessageSegment, TextPart, dump_messages
 from astrbot.api.web import json_response, request as web_request
 
+from . import itinerary
 from .activity import active_activity, close_day, observe_activity
 from .agenda import coordination, reconcile
-from .companionship import advance_meals, display_diagnostic, foreign_dialogue, life_hint, review_reply
-from .continuity import conversation_hint, keep_turn, life_summary, note_user_intent, reduce_repeated_ack
+from .companionship import advance_meals, display_diagnostic, foreign_dialogue, life_hint
+from .continuity import (
+    keep_turn, life_summary, note_user_intent,
+)
 from .creative.library import CreativeLibrary
 from .creative_link import refresh_creative
 from .cycle import phase_at, with_cycle
 from .debounce import TextDebounce
-from .delivery import render
+from .dialogue import KEY, LIFE, STYLE, approve, budget, project_history, resolve
+from astrbot.core.pipeline.context_utils import call_event_hook
+from astrbot.core.star.star_handler import EventType
+from .delivery import render, replace_reply_text
 from .diary_vault import DiaryVault, InvalidPassword, RetryLater
 from .emotion import BEIJING, TONE, Emotion
 from .expression import LEGACY_LABELS, disabled, instruction, project
-from .history import format_stamp, native_timestamps
+from .history import align_delivered_replies, delivered_reply_key, format_stamp, native_timestamps
 from .knowledge import knowledge_context, world_context
 from .legacy_data import dated_life_context, user_context
 from .life import choose_activity, validate_plan
@@ -45,7 +51,7 @@ from .panel import EXPRESSION_GROUPS, STAGE_LABELS, STAGES, panel_emotion, panel
 from .profiles import Profiles, SCHEMA, clean_settings
 from .runtime import Runtime, parse_object
 from .state import State
-from .temporal import calendar_context, clock_context, routine_exception
+from .temporal import calendar_context, routine_exception
 from .wardrobe import choose_outfit, records
 from .wardrobe_preview import wardrobe_paths, wardrobe_thumbnail
 from .weather import Weather, context as weather_context
@@ -53,6 +59,23 @@ from .weather import Weather, context as weather_context
 NAME = "astrbot_plugin_electronic_heart"
 OLD = "astrbot_plugin_private_companion"
 TURN = "_electronic_heart_turn"
+STEER_MARKER = "<system_reminder>\nThis is a steer for the current turn."
+
+
+def latest_reply_input(messages, original):
+    updates = []
+    for message in reversed(messages):
+        if message.role != "user":
+            continue
+        texts = [part.text.strip() for part in message.content if isinstance(part, TextPart) and part.text]
+        if texts and any(text.startswith(STEER_MARKER) for text in texts[1:]):
+            updates.append("\n".join(part.text.strip() for part in message.content
+                                     if isinstance(part, TextPart) and not getattr(part, "_no_save", False)
+                                     and not part.text.lstrip().startswith("<system_reminder>")))
+            continue
+        if texts and texts[0] == original.strip():
+            break
+    return "\n".join(reversed(updates)) if updates else original
 
 
 class ElectronicHeart(Star):
@@ -67,6 +90,8 @@ class ElectronicHeart(Star):
         self.weather = Weather()
         self.selection_lock = asyncio.Lock()
         self.debounce = TextDebounce()
+        self.private_version = 0
+        self.inflight_reply = None
         self.diary_sessions = {}
         self.generation = 0
         self._last_auto_voice = {}
@@ -89,6 +114,7 @@ class ElectronicHeart(Star):
         self.creative.start()
 
     async def terminate(self):
+        self.private_version += 1
         await self.creative.stop()
         self.debounce.clear()
         self.diary_sessions.clear()
@@ -109,22 +135,45 @@ class ElectronicHeart(Star):
             "这是后台结构化任务。严格按任务字段返回一个合法的 JSON 对象。"
             "字符串使用双引号，内部换行要转义，禁止附加解释、角色对白、Markdown 或多个对象。",
         ) if part)
-        provider = await self.context.get_current_chat_provider_id(origin)
+        config = self.context.get_config(umo=origin)
+        fallbacks = config.get("agent", {}).get("config", {}).get("model", {}).get("fallback_provider_ids", [])
+        fallbacks = [value for value in fallbacks if isinstance(value, str) and value] if isinstance(fallbacks, list) else []
+        try:
+            primary = await self.context.get_current_chat_provider_id(origin)
+        except Exception:
+            if not fallbacks:
+                raise
+            primary = None
+        providers = list(dict.fromkeys(([primary] if primary else []) + fallbacks))
         prompt = json.dumps(data, ensure_ascii=False)
-        for index in range(2):
-            if generation != self.generation:
-                raise ValueError("Persona changed before model request")
-            response = await asyncio.wait_for(self.context.llm_generate(
-                chat_provider_id=provider, system_prompt=system,
-                prompt=prompt,
-            ), timeout=45)
-            await self.record_usage(generation, origin, task, provider, getattr(response, "usage", None))
-            try:
-                return parse_object(response.completion_text or "")
-            except ValueError:
-                if index:
-                    raise
-                system += "\n上一次输出无法读取。请重新按字段约束生成完整 JSON 对象，宁可缩短其中的文字。"
+        review = task == "semantic_review"
+        last_error = None
+        for provider in providers:
+            timeout = (4 if provider == primary and len(providers) > 1 else 8) if review else 45
+            attempt_system = system
+            if provider != primary:
+                logger.info("电子姬的感情使用会话回退模型：任务=%s，模型=%s", task, provider)
+            for _ in range(1 if review and len(providers) > 1 else 2):
+                if generation != self.generation or origin != self.origin:
+                    raise ValueError("Persona changed before model request")
+                try:
+                    response = await asyncio.wait_for(self.context.llm_generate(
+                        chat_provider_id=provider, system_prompt=attempt_system, prompt=prompt,
+                    ), timeout=timeout)
+                    if getattr(response, "role", None) == "err":
+                        raise RuntimeError("Model returned an error response")
+                except Exception as exc:
+                    last_error = exc
+                    if review:
+                        logger.info("电子姬复核模型未返回：模型=%s，原因=%s", provider, type(exc).__name__)
+                    break
+                await self.record_usage(generation, origin, task, provider, getattr(response, "usage", None))
+                try:
+                    return parse_object(response.completion_text or "")
+                except ValueError as exc:
+                    last_error = exc
+                    attempt_system += "\n上一次输出无法读取。请重新按字段约束生成完整 JSON 对象，宁可缩短其中的文字。"
+        raise RuntimeError("No structured model response") from last_error
 
     async def record_usage(self, generation, origin, task, provider, usage):
         async with self.lock:
@@ -147,7 +196,7 @@ class ElectronicHeart(Star):
         return "\n".join((calendar_context(now), world_context({**world, "owner": ""}, excerpts),
                           life, life_summary(profile), food))
 
-    async def read_recent(self, *, timestamps=True):
+    async def read_recent(self, *, timestamps=True, text_limit=600):
         manager = self.context.conversation_manager
         origin = self.origin
         cid = await manager.get_curr_conversation_id(origin)
@@ -158,17 +207,15 @@ class ElectronicHeart(Star):
         history = json.loads(raw or "[]") if isinstance(raw, str) else raw
         history = history if isinstance(history, list) else []
         timeline = await asyncio.to_thread(native_timestamps, self.conversation_db, cid, origin, history) if timestamps else {}
+        profile = self.store.profile(self.persona, origin) or {}
+        receipts = list(profile.get("delivered_reply_corrections", []))
+        if pending := getattr(self, "inflight_reply", None):
+            receipts.append(pending)
+        history = align_delivered_replies(history, receipts, cid)
         recent = []
         for index in range(max(0, len(history) - 10), len(history)):
-            item = history[index]
-            if not isinstance(item, dict) or item.get("role") not in {"user", "assistant"}:
-                continue
-            body = item.get("content")
-            if isinstance(body, list):
-                body = " ".join(str(part.get("text") or "") for part in body
-                                if isinstance(part, dict) and part.get("type") in {"text", "input_text"})
-            if isinstance(body, str) and body.strip():
-                stamped = {"role": item["role"], "content": body[:600]}
+            for item in project_history([history[index]]):
+                stamped = {**item, "content": item["content"][:text_limit]}
                 if index in timeline:
                     stamped.update(recorded_at=format_stamp(timeline[index]), timestamp_source="AstrBot 写入时间")
                 recent.append(stamped)
@@ -664,6 +711,7 @@ class ElectronicHeart(Star):
         if (not await self.accepts_event(event) or generation != self.generation or event.is_stopped()):
             return
         event.set_extra("enable_streaming", False)
+        event.set_extra("enable_reasoning", False)
         settings = self.config.get("continuity", {})
         if not settings.get("debounce"):
             return
@@ -683,6 +731,75 @@ class ElectronicHeart(Star):
             event.message_str = event.message_obj.message_str = merged
             event.message_obj.message = [Plain(merged)]
 
+    @filter.on_llm_request(priority=260000)
+    async def open_private_turn(self, event, request):
+        if (event.get_extra(KEY) or self.blocking_reason() or event.get_group_id()
+                or event.unified_msg_origin != self.origin or event.get_platform_name() != "aiocqhttp"
+                or not request.conversation):
+            return
+        text = str(event.message_str or request.prompt or "").strip()
+        if text.startswith(("/", "／", "!", "！")) or not await self.selected_persona(
+                self.origin, event.get_platform_name(), getattr(request.conversation, "persona_id", None)):
+            return
+        profile = self.store.profile(self.persona, self.origin) or {}
+        receipts = list(profile.get("delivered_reply_corrections", []))
+        if pending := getattr(self, "inflight_reply", None):
+            receipts.append(pending)
+        rows = project_history(request.contexts, receipts, request.conversation.cid)
+        parts = event.get_messages() or []
+        quote = next((p.message_str or getattr(p, "text", "") for p in parts
+                      if type(p).__name__ == "Reply"), "")
+        media = any(type(p).__name__ not in ("Plain", "Reply") for p in parts)
+        index = profile.get("dialogue_index", {})
+        if index.get("cid") != request.conversation.cid or not rows:
+            index = {}
+        turn = resolve(text, rows, self.config["continuity"], quote, media,
+                       notices=profile.get("notice_keys", ()), index=index.get("topics", ()))
+        self.private_version += 1
+        turn.version = self.private_version
+        event.set_extra(KEY, turn)
+        event.set_extra("_private_turn_current", lambda: self.current_private_turn(event, turn))
+        event.set_extra("_private_history_projector", self.private_history)
+        event.set_extra("enable_streaming", False)
+        event.set_extra("enable_reasoning", False)
+
+    def private_history(self, history, cid):
+        profile = self.store.profile(self.persona, self.origin) or {}
+        rows = project_history(history, profile.get("delivered_reply_corrections", []), cid)
+        return resolve("", rows, self.config["continuity"]).history
+
+    @filter.on_llm_request(priority=-2000000)
+    async def seal_private_turn(self, event, request):
+        turn = event.get_extra(KEY)
+        if not turn:
+            return
+        if turn.route:
+            turn.limit = max(turn.limit, self.config["continuity"].get("task_tokens", 24000))
+        if hint := turn.hint():
+            request.extra_user_content_parts.append(TextPart(text=hint).mark_as_temp())
+        if itinerary.RELATED.search(turn.text + " " + turn.focus):
+            try:
+                trip = await asyncio.to_thread(itinerary.recall, self.conversation_db,
+                                               request.conversation.cid, self.origin,
+                                               datetime.now(BEIJING), turn.text)
+                if facts := itinerary.hint(trip):
+                    request.extra_user_content_parts.append(TextPart(text="【短期行程】" + facts).mark_as_temp())
+            except (OSError, ValueError, sqlite3.Error):
+                logger.warning("PrivateTurn itinerary lookup failed")
+        decision = event.get_extra("_intent_bridge_route") or {}
+        planned = [call["name"] for call in decision.get("calls", [])]
+        # Fail closed on a malformed third-party schema. Do not expose the unbounded archive.
+        request.contexts = turn.history
+        try:
+            stats = budget(request, turn, planned, task_limit=self.config["continuity"].get("task_tokens", 24000))
+        except (TypeError, ValueError, AttributeError):
+            logger.exception("PrivateTurn cannot serialize tool schema")
+            request.func_tool = None
+            stats = budget(request, turn)
+        logger.info("PrivateTurn v%s %s", turn.version, stats)
+        if stats["estimated"] > turn.limit:
+            logger.warning("PrivateTurn required content exceeds budget, keeping user input intact")
+
     @filter.on_llm_request(priority=-300000)
     async def on_llm_request(self, event, request):
         if self.blocking_reason() or event.unified_msg_origin != self.origin or event.get_group_id():
@@ -693,7 +810,7 @@ class ElectronicHeart(Star):
         text = str(event.message_str or "").strip()
         if text.startswith(("/", "／", "!", "！")):
             return
-        if not await self.selected_persona(
+        if not event.get_extra(KEY) and not await self.selected_persona(
             event.unified_msg_origin, event.get_platform_name(),
             getattr(getattr(request, "conversation", None), "persona_id", None),
         ):
@@ -730,6 +847,9 @@ class ElectronicHeart(Star):
                 event.set_extra(TURN, snapshot)
                 event.set_extra("_electronic_heart_generation", generation)
         snapshot = event.get_extra(TURN)
+        cid = getattr(getattr(request, "conversation", None), "cid", None)
+        if cid:
+            event.set_extra("_electronic_heart_conversation_id", cid)
         if any((getattr(part, "text", "") or "").startswith("【电子姬本轮状态】")
                for part in request.extra_user_content_parts):
             return
@@ -737,6 +857,8 @@ class ElectronicHeart(Star):
         cycle = self._cycle(now)
         snapshot = project(with_cycle(snapshot, cycle), self.disabled_emotions())
         profile = self.store.profile(persona, self.origin) or {}
+        turn = event.get_extra(KEY)
+        life_requested = bool(LIFE.search(text))
         activity = choose_activity(self.runtime.slots(profile), now, snapshot["activity_preference"])
         cycle_hint = ""
         if cycle:
@@ -745,11 +867,11 @@ class ElectronicHeart(Star):
                 cycle_hint = f"当前人格的模拟周期阶段：{cycle['phase']}。{cycle_hint}"
         world = self.config.get("worldbook", {})
         sources = world.get("sources", "")
-        knowledge = await asyncio.to_thread(knowledge_context, self.knowledge_root, sources, text) if sources else ""
+        knowledge = await asyncio.to_thread(knowledge_context, self.knowledge_root, sources, text) if sources and not (turn and turn.focus) else ""
         backdrop = world_context(world, knowledge)
         if generation != self.generation:
             return
-        forecast = await self.weather.get(persona, self.config["weather"])
+        forecast = await self.weather.get(persona, self.config["weather"]) if re.search(r"天气|雨|雪|气温|冷|热|出门|风", text) else None
         if generation != self.generation:
             return
         media = await self.media_context(event)
@@ -775,18 +897,21 @@ class ElectronicHeart(Star):
         actual = f"已有活动回执：{observed['title']}。" if observed else ""
         lived = dated_life_context(profile.get("life_archive", {}), now.date().isoformat())
         user = user_context(profile.get("user_archive") or {})
-        chronology = ""
-        try:
-            _, recent = await self.read_recent()
-        except Exception:
-            recent = []
-        if generation != self.generation:
-            return
-        known = [row for row in recent if row.get("recorded_at")][-4:]
-        if known:
-            chronology = "最近历史及其记录时间（写入时间未必是实际发出时间）：\n" + "\n".join(
-                f"{row['recorded_at']} {row['role']}：{row['content'][:130]}" for row in known
-            )
+        if turn and turn.focus and not turn.route:
+            backdrop = world_context({**world, "owner": "", "character": ""}, "")
+        details = []
+        if life_requested:
+            details.extend([actual, schedule, self._routines(now), calendar_context(now),
+                            life_hint(profile, now.date().isoformat(), now, continuity),
+                            life_summary(profile), lived])
+        if not turn or turn.recall:
+            details.extend([user, limits, diary_hint(profile, now.date()) if continuity.get("diary_derivatives") else ""])
+        if continuity.get("meals") and continuity.get("meal_feedback") and re.search("吃|喝|菜|饭|餐", text):
+            details.insert(0, feedback_hint(profile, now))
+        if media:
+            request.extra_user_content_parts.append(TextPart(text=media).mark_as_temp())
+        if backdrop:
+            request.extra_user_content_parts.append(TextPart(text="【世界资料】" + backdrop).mark_as_temp())
         rel = self.config.get("relationship", {})
         hint = (
             f"【电子姬本轮状态】关系阶段为{rel['stage']}。"
@@ -794,16 +919,10 @@ class ElectronicHeart(Star):
             f"关系背景：{rel.get('background') or '沿用已建立的关系'}。\n"
             f"主要用户边界：{rel.get('boundaries') or '遵守当前人格与会话边界'}。\n"
             f"心情：{snapshot['mood']}，互动状态：{snapshot['mode_label']}。{TONE[snapshot['mode']]}。\n"
-            "区分用户原话、引用与转发的说话人。先承接本轮新内容，避免套用已结束话题。"
-            "不要复述内部状态。动作与神态独占一行，用「」括住，指代当前聊天对象一律用你。实际台词另起一行。\n"
-            + ("确需表情时可调用 electronic_heart_request_meme，只描述希望表达的含义。\n"
-               if self.config.get("delivery", {}).get("semantic_meme") else "")
-            + instruction(self.disabled_emotions()) + "\n" + clock_context(now) + self._routines(now)
-            + "\n".join(("", calendar_context(now), weather_context(forecast), schedule, actual, cycle_hint, backdrop, media, limits, lived, user, chronology,
-                          life_summary(profile), life_hint(profile, now.date().isoformat(), now, continuity),
-                          diary_hint(profile, now.date()) if continuity.get("diary_derivatives") else "",
-                          feedback_hint(profile, now) if continuity.get("meals") and continuity.get("meal_feedback") else "",
-                          conversation_hint(profile, time.time(), text, recent)))
+            + "\n".join(filter_text for filter_text in (
+                STYLE, instruction(self.disabled_emotions()), cycle_hint,
+                weather_context(forecast) if forecast else "",
+                *details) if filter_text)
         )
         async with self.lock:
             if generation != self.generation or any(
@@ -1034,49 +1153,50 @@ class ElectronicHeart(Star):
             )
 
         translate = translate_current if self.config.get("continuity", {}).get("voice_translation") else None
-        classify = classify_current if delivery.get("implicit_narration", True) else None
+        classify = classify_current if synthesize and delivery.get("implicit_narration", True) else None
         return await render(text, datetime.now(BEIJING), Plain, Record.fromFileSystem, synthesize, translate,
                             classify=classify, identify=identify_recipient)
 
+    @filter.on_agent_begin(priority=-2000000)
+    async def private_agent_started(self, event, run_context):
+        if event.get_extra(KEY):
+            event.set_extra("_private_agent_running", True)
+
     @filter.on_agent_done(priority=-100000)
-    async def review_completed_reply(self, event, run_context, response):
-        generation = self.generation
-        if (self.blocking_reason() or not event.get_extra(TURN)
-                or event.get_extra("_electronic_heart_generation") != generation
-                or not self.config.get("continuity", {}).get("semantic_review")
-                or getattr(response, "role", None) != "assistant"
-                or getattr(run_context, "run_end_reason", None) not in (None, "completed")):
+    async def settle_private_input(self, event, run_context, response):
+        turn = event.get_extra(KEY)
+        if not turn:
             return
-        text = response.completion_text
-        if not isinstance(text, str) or not text:
+        event.set_extra("_private_agent_running", False)
+        if getattr(response, "role", None) == "err" or run_context.run_end_reason in ("error", "cancelled"):
+            event.set_extra("_private_failed", True)
+            await self.cancel_private(event)
             return
         messages = run_context.messages
-        if not messages or messages[-1].role != "assistant":
-            return
-        parts = [part for part in messages[-1].content if isinstance(part, TextPart)]
-        if len(parts) != 1 or parts[0].text != text:
-            return
-        profile = self.store.profile(self.persona, self.origin) or {}
-        previous = [row["text"] for row in profile.get("turn_context", []) if row.get("role") == "assistant"][-3:]
-        revised, record = await review_reply(self, event.message_str or "", text, previous)
-        if not record or generation != self.generation or event.is_stopped():
-            return
-        async with self.lock:
-            if generation != self.generation:
-                return
-            if revised != text:
-                if response.result_chain and any(not isinstance(part, Plain) for part in response.result_chain.chain):
-                    return
-                response.completion_text = revised
-                parts[0].text = revised
-            record["day"] = datetime.now(BEIJING).date().isoformat()
-            profile["reply_reviews"] = [*profile.get("reply_reviews", [])[-79:], record]
-            self.store.save()
+        incoming = latest_reply_input(messages, turn.text)
+        turn.followup(incoming)
+        raw = getattr(response, "completion_text", "")
+        last = messages[-1] if messages else None
+        if last and last.role == "assistant":
+            raw = "\n".join(p.text for p in last.content or [] if isinstance(p, TextPart)) or raw
+        cid = event.get_extra("_electronic_heart_conversation_id")
+        if cid and incoming and raw:
+            last_user = next((m for m in reversed(messages) if m.role == "user"), None)
+            if last_user:
+                rows = project_history(dump_messages([last_user], include_temporary=False))
+                if rows:
+                    incoming = rows[0]["content"]
+            receipt = {"cid": cid, "user": delivered_reply_key(incoming),
+                       "draft": delivered_reply_key(raw), "sent": ""}
+            event.set_extra("_private_receipt", receipt)
+            if turn.version == self.private_version:
+                self.inflight_reply = receipt
+        evidence = [str(m.content)[:1000] for m in messages[-6:] if m.role == "tool"]
+        event.set_extra("_private_evidence", "\n".join(evidence))
 
     @filter.after_message_sent(priority=-1090000)
     async def remember_delivered_turn(self, event):
-        if (event.get_extra("_electronic_heart_generation") != self.generation
-                or event.get_extra("_electronic_heart_partial_delivery")):
+        if event.get_extra("_electronic_heart_generation") != self.generation:
             return
         text = event.get_extra("_electronic_heart_reply_text")
         if not text:
@@ -1087,7 +1207,16 @@ class ElectronicHeart(Star):
                 if event.get_extra("_electronic_heart_delivery_recorded"):
                     return
                 if keep_turn(profile, "assistant", text, time.time()):
-                    incoming = str(event.message_str or "").strip()
+                    if record := event.get_extra("_electronic_heart_reply_review"):
+                        record = {**record, "day": datetime.now(BEIJING).date().isoformat()}
+                        profile["reply_reviews"] = [*profile.get("reply_reviews", [])[-79:], record]
+                    incoming = event.get_extra(KEY).text if event.get_extra(KEY) else str(event.message_str or "").strip()
+                    cid = event.get_extra("_electronic_heart_conversation_id")
+                    if cid:
+                        index = profile.get("dialogue_index", {})
+                        topics = index.get("topics", []) if index.get("cid") == cid else []
+                        profile["dialogue_index"] = {"cid": cid, "topics": [*topics[-15:], text[:240]]}
+                    self.commit_receipt(event, profile, text)
                     if (incoming and self.config.get("continuity", {}).get("expression_learning")
                             and all(isinstance(part, Plain) for part in event.get_messages())):
                         profile["expression_samples"] = [*profile.get("expression_samples", [])[-29:],
@@ -1098,22 +1227,48 @@ class ElectronicHeart(Star):
 
     @filter.on_decorating_result(priority=-1000)
     async def decorate_result(self, event):
-        if (self.blocking_reason() or not event.get_extra(TURN)
-                or event.get_extra("_electronic_heart_generation") != self.generation):
+        if not event.get_extra(TURN):
             return
         result = event.get_result()
-        if not result or not result.chain or not any(isinstance(item, Plain) for item in result.chain):
+        if self.blocking_reason() or event.get_extra("_electronic_heart_generation") != self.generation:
+            if result and result.is_model_result() and event.get_extra(KEY):
+                await self.finish_private(event, result, [], True)
+            return
+        if not result or not result.chain:
+            return
+        # Tool-loop intermediate narration has no final receipt and cannot close the turn.
+        if event.get_extra("_private_agent_running") and result.is_llm_result():
+            result.chain = [part for part in result.chain if not isinstance(part, Plain)]
+            return
+        if event.get_extra(KEY) and result.is_model_result() and not result.is_llm_result():
+            await self.finish_private(event, result, [], True)
+            return
+        if not result.is_llm_result() or not any(isinstance(item, Plain) for item in result.chain):
             return
         event.set_extra("_electronic_heart_owns_delivery", True)
         chain = list(result.chain)
+        turn = event.get_extra(KEY)
         text = "\n".join(item.text for item in chain if isinstance(item, Plain))
-        if len(chain) == 1 and isinstance(chain[0], Plain):
+        if turn:
+            if turn.closed:
+                result.chain = []
+                return
+            turn.closed = True
+            result.chain = []
+            if not self.current_private_turn(event, turn):
+                await self.finish_private(event, result, [], True)
+                return
             profile = self.store.profile(self.persona, self.origin) or {}
-            previous = next((row["text"] for row in reversed(profile.get("turn_context", []))
-                             if row["role"] == "assistant"), "")
-            shortened = reduce_repeated_ack(event.message_str or "", text, previous)
-            if shortened != text:
-                text, chain = shortened, [Plain(shortened)]
+            revised, record = await approve(self, turn, text, profile, time.time(),
+                                            event.get_extra("_private_evidence") or "")
+            if record:
+                event.set_extra("_electronic_heart_reply_review", record)
+                logger.info("PrivateTurn v%s %s", turn.version, record)
+            if revised != text:
+                chain = replace_reply_text(chain, Plain, text, revised) if revised else []
+                if not chain:
+                    await self.finish_private(event, result, [], True)
+                    return
         parts = []
         block = []
         for item in chain:
@@ -1126,28 +1281,64 @@ class ElectronicHeart(Star):
                 parts.append(item)
         if block:
             parts.extend(await self.render_continuation("\n".join(block), event))
-        if event.get_extra("_electronic_heart_generation") != self.generation:
+        if not turn:
+            result.chain = parts
             return
-        if not parts:
-            result.chain = []
-            return
-        # aiocqhttp dispatches a mixed ordinary chain in one CQ message. Send
-        # the prefix sequentially and let the host deliver the final segment,
-        # preserving its normal after_message_sent callback for continuations.
-        for part in parts[:-1]:
-            try:
+        delivered = []
+        # Own the tail too. The native sender fires its after-hook even on some send errors.
+        result.chain = []
+        try:
+            for part in parts:
+                if not self.current_private_turn(event, turn):
+                    break
                 await event.send(MessageChain(chain=[part]))
-            except Exception as exc:
-                logger.warning("回复分段送达未确认：%s", type(exc).__name__)
-                event.set_extra("_electronic_heart_partial_delivery", True)
-                result.chain = []
-                return
-        delivered_text = "\n".join(part.text for part in parts
-                                   if isinstance(part, (Plain, Record)) and getattr(part, "text", None))
-        event.set_extra("_electronic_heart_reply_text", delivered_text)
+                delivered.append(part)
+        except Exception as exc:
+            logger.warning("PrivateTurn v%s send failure %s", turn.version, type(exc).__name__)
+        finally:
+            await self.finish_private(event, result, delivered, not parts or len(delivered) < len(parts))
+
+    def current_private_turn(self, event, turn):
+        return (turn.version == self.private_version and not event.is_stopped()
+                and event.get_extra("_electronic_heart_generation") == self.generation
+                and not event.get_extra("_private_failed"))
+
+    async def finish_private(self, event, result, parts, partial):
+        text = "\n".join(part.text for part in parts if isinstance(part, (Plain, Record))
+                         and getattr(part, "text", None))
+        event.set_extra("_electronic_heart_partial_delivery", partial)
+        event.set_extra("_electronic_heart_reply_text", text)
         event.set_extra("_electronic_heart_full_delivery", parts)
-        result.chain = parts[-1:]
-        # Already rendered. A general result is exempt from the host's
-        # LLM-only TTS pass on standard AstrBot.
-        result.set_result_content_type(ResultContentType.GENERAL_RESULT)
-        result.use_t2i_ = False
+        if partial:
+            event.set_extra("meme_manager_pending_images", None)
+        result.chain = list(parts)
+        try:
+            if parts:
+                await call_event_hook(event, EventType.OnAfterMessageSentEvent)
+            else:
+                await self.cancel_private(event)
+        finally:
+            result.chain = []
+        logger.info("PrivateTurn v%s delivered=%d partial=%s", event.get_extra(KEY).version, len(parts), partial)
+
+    async def cancel_private(self, event):
+        star = self.context.get_registered_star("astrbot_plugin_memory_branches")
+        discard = getattr(getattr(star, "star_cls", None), "discard_private_turn", None)
+        if discard:
+            discard(event)
+        if event.get_extra("_private_receipt") and event.get_extra("_electronic_heart_generation") == self.generation:
+            async with self.lock:
+                profile = self.store.profile(self.persona, self.origin, create=True)
+                self.commit_receipt(event, profile, "")
+                self.store.save()
+
+    def commit_receipt(self, event, profile, text):
+        receipt = event.get_extra("_private_receipt")
+        if not receipt:
+            return
+        if receipt is self.inflight_reply:
+            self.inflight_reply = None
+        if receipt["draft"] != delivered_reply_key(text):
+            profile["delivered_reply_corrections"] = [
+                *profile.get("delivered_reply_corrections", [])[-39:], {**receipt, "sent": text}]
+        event.set_extra("_private_receipt", None)

@@ -12,12 +12,13 @@ from .activity import active_activity, close_day
 from .agenda import snapshot_day
 from .candidates import propose, recent_duplicate
 from .companionship import Companionship, advance_meals
+from .history import delivered_reply_key
 from .continuity import keep_scene
 from .emotion import BEIJING
 from .life import choose_activity, validate_plan
 from .life_records import conversation_receipts, diary_derivatives, diary_fingerprint
 from .meals import note_offer
-from .memo import reminder_delivered
+from .memo import reminder_delivered, reminder_message
 from .operation_stats import audit, unanswered
 from .proactive_motive import REASONS, judge, record as motive_record, waiting as motive_waiting
 from .weather import alerts
@@ -403,6 +404,8 @@ class Runtime:
             return
         async with host.lock:
             receipt["status"] = "archived"
+            if (receipt.get("source_key") or [""])[0] in ("weather", "reminder"):
+                profile["notice_keys"] = [*profile.get("notice_keys", [])[-15:], delivered_reply_key(receipt["archive_text"])]
             receipt.pop("archive_text", None)
             key = receipt.get("source_key") or [""]
             audit(profile, datetime.now(BEIJING), "archived", "已写入会话历史",
@@ -469,7 +472,7 @@ class Runtime:
                 await log("blocked", "重复天气消息")
                 return False
         elif reminder_only:
-            text = "便签提醒：" + source["title"]
+            text = reminder_message(source["title"], host.config.get("weather", {}))
         else:
             use_motive = settings.get("persona_motive")
             if use_motive:

@@ -355,6 +355,16 @@
         "description": "在触达时段允许主动发送天气提醒",
         "default": false
       },
+      "cohabiting_reminders": {
+        "type": "bool",
+        "description": "同居提醒",
+        "default": true
+      },
+      "spoken_time": {
+        "type": "bool",
+        "description": "时间口语化",
+        "default": true
+      },
       "remind_rain": {
         "type": "bool",
         "description": "提醒降雨",
@@ -410,9 +420,18 @@
         "description": "生成每日诊断复盘",
         "default": false
       },
+      "chat_tokens": {
+        "type": "int", "description": "私聊输入预算（估算 token）", "default": 12000, "min": 6000, "max": 48000
+      },
+      "task_tokens": {
+        "type": "int", "description": "工具和长消息输入预算（估算 token）", "default": 24000, "min": 12000, "max": 96000
+      },
+      "recent_turns": {
+        "type": "int", "description": "私聊近期轮数", "default": 8, "min": 2, "max": 24
+      },
       "semantic_review": {
         "type": "bool",
-        "description": "复核疑似同义复读",
+        "description": "复核疑似复读与话题偏离",
         "default": false
       },
       "expression_learning": {

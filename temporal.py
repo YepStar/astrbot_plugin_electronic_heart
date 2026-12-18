@@ -4,6 +4,37 @@ import re
 from datetime import timedelta
 
 
+def chinese_number(value):
+    digits = "零一二三四五六七八九"
+    tens, units = divmod(value, 10)
+    if not tens:
+        return digits[units]
+    return (digits[tens] if tens > 1 else "") + "十" + (digits[units] if units else "")
+
+
+def spoken_clock(hour, minute, daypart=""):
+    if not daypart:
+        if hour < 5:
+            daypart = "凌晨"
+        elif hour < 10:
+            daypart = "早上"
+        elif hour < 12:
+            daypart = "上午"
+        elif hour < 13:
+            daypart = "中午"
+        elif hour < 18:
+            daypart = "下午"
+        else:
+            daypart = "晚上"
+    hour12 = hour % 12 or 12
+    label = daypart + ("两" if hour12 == 2 else chinese_number(hour12)) + "点"
+    if minute == 30:
+        return label + "半"
+    if minute:
+        return label + ("零" if minute < 10 else "") + chinese_number(minute) + "分"
+    return label
+
+
 def clock_context(now):
     minute = now.hour * 60 + now.minute
     label = "凌晨" if minute < 300 else "清晨" if minute < 450 else "早上" if minute < 630 else "上午后段" if minute < 705 else "中午" if minute < 810 else "下午" if minute < 1050 else "傍晚" if minute < 1170 else "晚上" if minute < 1350 else "深夜"
