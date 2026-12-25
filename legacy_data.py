@@ -53,19 +53,11 @@ def dated_life_context(data, day):
 
 
 def user_context(data):
-    owner = data.get("owner", {})
     unified = data.get("unified", {})
     result = []
-    for label, value in (("偏好的称呼", unified.get("preferred_address")),
-                         ("对话风格偏好", unified.get("style"))):
-        if isinstance(value, str) and value.strip():
-            result.append(f"{label}：{value.strip()[:180]}")
-    loops = [item for item in (owner.get("open_loops") or [])[-5:]
-             if isinstance(item, dict) and item.get("status") in {"open", "pending"}]
-    for item in loops:
-        text = item.get("summary") or item.get("topic")
-        if isinstance(text, str) and text.strip():
-            result.append("旧档案中的未完话题：" + text[:130])
+    address = unified.get("preferred_address")
+    if isinstance(address, str) and address.strip():
+        result.append("偏好的称呼：" + address.strip()[:180])
     if result:
         result.append("以上是此前的档案，用户最新明确表达优先。")
     return "\n".join(result)

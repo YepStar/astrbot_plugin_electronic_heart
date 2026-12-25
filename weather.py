@@ -66,6 +66,7 @@ def decode(payload, settings, now):
     rainfall = number(payload.get("precipitation")) or 0
     hourly = payload.get("hourly_forecast")
     future = []
+    phenomena = {}
     if isinstance(hourly, list):
         for row in hourly[:48]:
             if not isinstance(row, dict):
@@ -76,6 +77,9 @@ def decode(payload, settings, now):
                 continue
             if not 0 <= (hour - now).total_seconds() <= 12 * 3600:
                 continue
+            weather = row.get("weather")
+            if isinstance(weather, str):
+                phenomena[hour] = weather
             probability = number(row.get("pop"))
             if probability is not None and not 0 <= probability <= 100:
                 probability = None
@@ -84,7 +88,9 @@ def decode(payload, settings, now):
         "place": f"{province or ''}{city}" if province != city else city,
         "time": stamp.isoformat(), "condition": condition, "source": SOURCE,
         "temperature": temperature, "apparent": number(payload.get("feels_like")),
-        "wet_now": "雨" in condition or rainfall >= 0.1, "future": sorted(future, key=lambda row: row[0]),
+        "aqi": number(payload.get("aqi")), "aqi_level": number(payload.get("aqi_level")),
+        "aqi_category": payload.get("aqi_category"), "phenomena": phenomena,
+        "wet_now": not any(word in condition for word in ("雪", "冰雹")) and ("雨" in condition or rainfall >= 0.1), "future": sorted(future, key=lambda row: row[0]),
     }
 
 
@@ -115,9 +121,54 @@ def alerts(snapshot, now, settings):
     local = datetime.fromisoformat(snapshot["time"]).tzinfo
     day = now.astimezone(local).date().isoformat()
     future = [row for row in snapshot["future"] if row[0] >= now]
+    condition = snapshot.get("condition", "")
+    phenomena = snapshot.get("phenomena", {})
+    upcoming = [(row[0], phenomena.get(row[0], "")) for row in future
+                if row[0] - now <= timedelta(hours=6)]
+    for word, key, advice in (
+        ("冰雹", "hail", "先在屋里等等，别急着出门呀。"),
+        ("雪", "snow", "路上可能会滑，走慢点呀。"),
+        ("霾", "haze", "出门记得戴好口罩呀。"),
+    ):
+        present = word in condition
+        hour = next((hour for hour, weather in upcoming if word in weather), None)
+        if not present and hour is None:
+            continue
+        if present:
+            lead = "外面" if cohabiting else "看预报，你那边"
+            detail = "有点雾霾" if word == "霾" else f"正在下{word}"
+        else:
+            lead = forecast_prefix + _forecast_time(hour, now, spoken=spoken)
+            detail = "可能有雾霾" if word == "霾" else f"可能会下{word}"
+        entries.append((f"{day}:{key}", f"{lead}{detail}，{advice}"))
+    aqi = snapshot.get("aqi")
+    polluted = ((aqi or 0) > 100 or (snapshot.get("aqi_level") or 0) >= 3
+                or "污染" in str(snapshot.get("aqi_category") or ""))
+    if polluted and not any(key.endswith(":haze") for key, _ in entries):
+        where = "外面" if cohabiting else "我看你那边"
+        entries.append((f"{day}:air", f"{where}空气质量不太好，今天少在外面待太久呀。"))
+    for key, exceeds, advice in (
+        ("heat", lambda value: value > 38, "出门记得带水，尽量走阴凉的地方呀。"),
+        ("freeze", lambda value: value < -5, "出门把围巾和手套都戴上呀。"),
+    ):
+        current = exceeds(temp)
+        forecast = next(((row[0], row[1]) for row in future if row[1] is not None and exceeds(row[1])), None)
+        if not current and forecast is None:
+            continue
+        if current:
+            lead = "外面已经" if cohabiting else "我看你那边已经"
+            value = temp
+        else:
+            hour, value = forecast
+            lead = forecast_prefix + _forecast_time(hour, now, spoken=spoken, include_day=True) + "可能到"
+        degrees = f"{abs(value):g}度"
+        if key == "freeze":
+            degrees = "零下" + degrees
+        ending = "了" if current else ""
+        entries.append((f"{day}:{key}", f"{lead}{degrees}{ending}，{advice}"))
     forecast_rain = next((row for row in future if row[0] - now <= timedelta(hours=6)
                          and row[2] is not None and row[2] >= settings.get("rain_probability", 60)
-                         and row[3] >= 0.1), None)
+                         and row[3] >= 0.1 and not any(word in phenomena.get(row[0], "") for word in ("雪", "冰雹"))), None)
     if settings.get("remind_rain", True):
         if snapshot["wet_now"]:
             where = "外面" if cohabiting else "我看天气那边"
@@ -136,7 +187,7 @@ def alerts(snapshot, now, settings):
         if temperatures:
             hour, low, _, _ = min(temperatures, key=lambda row: row[1])
             drop = temp - low
-            if drop >= settings.get("cold_drop", 6):
+            if low >= -5 and drop >= settings.get("cold_drop", 6):
                 when = _forecast_time(hour, now, spoken=spoken, include_day=True)
                 entries.append((f"{day}:cold", f"{forecast_prefix}{when}可能降到{low:.0f}℃，比现在低约{drop:.0f}℃。出门多穿一件呀～"))
     return entries
@@ -167,7 +218,7 @@ class Weather:
                     return None
                 query = {"adcode": adcode} if adcode else {"city": city}
                 payload = await asyncio.to_thread(self.fetch, WEATHER_URL, {
-                    **query, "hourly": "true", "lang": "zh",
+                    **query, "hourly": "true", "extended": "true", "lang": "zh",
                 })
                 snapshot = decode(payload, settings, now)
             except (OSError, ValueError, LookupError, TypeError):

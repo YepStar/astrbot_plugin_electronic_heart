@@ -1,0 +1,47 @@
+--- a/astrbot_plugin_misc_adapter/features/private_continuation/main.py
++++ b/astrbot_plugin_misc_adapter/features/private_continuation/main.py
+@@ -17,12 +17,26 @@
+         star = self.context.get_registered_star('astrbot_plugin_private_companion')
+         return getattr(star, 'star_cls', None) if star else None
+ 
++    def electronic_heart(self, event):
++        star = self.context.get_registered_star("astrbot_plugin_electronic_heart")
++        host = getattr(star, "star_cls", None) if getattr(star, "activated", True) else None
++        if (host and event and callable(getattr(host, "blocking_reason", None))
++                and not host.blocking_reason() and event.unified_msg_origin == host.origin):
++            return host
++        return None
++
+     def voice_mode(self, event):
++        if self.electronic_heart(event):
++            return event.get_extra("_intent_bridge_voice_decision") != "text"
+         companion = self.companion()
+         decide = getattr(companion, 'requested_continuation_voice_mode', None)
+         return bool(decide(event)) if callable(decide) else False
+ 
+     async def render(self, text, event, voice):
++        host = self.electronic_heart(event)
++        if host and await host.accepts_event(event):
++            parts = await host.render_continuation(text, event, voice=voice)
++            return [MessageChain(chain=[part]) for part in parts]
+         companion = self.companion()
+         render = getattr(companion, 'render_requested_continuation', None)
+         if callable(render) and event is not None:
+--- a/astrbot_plugin_misc_adapter/features/private_continuation/controller.py
++++ b/astrbot_plugin_misc_adapter/features/private_continuation/controller.py
+@@ -177,7 +177,14 @@
+         # Core clears event.result immediately after after_message_sent hooks.
+         # Capture it before scheduling, while background tails still keep their
+         # separate delivery receipts and must finish before continuation starts.
+-        plan['first_result'] = event.get_result()
++        if event.get_extra("_electronic_heart_partial_delivery"):
++            return
++        first = event.get_result()
++        full_delivery = event.get_extra("_electronic_heart_full_delivery")
++        if first is not None and full_delivery:
++            first = copy.copy(first)
++            first.chain = full_delivery
++        plan['first_result'] = first
+         event.set_extra('private_continuation_started', True)
+         self.task = asyncio.create_task(self.start_after_delivery(event, plan))
+ 

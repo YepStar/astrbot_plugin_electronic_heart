@@ -1,0 +1,299 @@
+--- a/astrbot_plugin_content_companion/main.py
++++ b/astrbot_plugin_content_companion/main.py
+@@ -84,14 +84,16 @@
+ 
+     def status(self) -> dict[str, Any]:
+         managed = self._plugin._managed_by_private_companion()
++        heart = self._plugin._electronic_heart_owner()
++        available = self._plugin.enabled and (managed or heart is not None)
+         migration_completed = bool(self._plugin.host.data.get("legacy_migration_completed"))
+         value = {
+             "installed": True,
+             "enabled": self._plugin.enabled,
+-            "available": bool(self._plugin.enabled and managed),
++            "available": available,
+             "managed_by_private_companion": managed,
+-            "reason": "" if managed else "private_companion_required",
+-            "mode": "managed" if managed else "unavailable",
++            "reason": "" if managed or heart is not None else "private_companion_required",
++            "mode": "managed" if managed else "electronic_heart" if heart is not None else "unavailable",
+             "data_owner": "content_companion",
+             "migration": {
+                 "completed": migration_completed,
+@@ -156,7 +158,11 @@
+ 
+     async def create_project(self, owner: Any | None, source_text: str) -> dict[str, Any] | None:
+         host = self._owner(owner)
+-        project = await host._generate_creative_project({"source": "user", "label": "用户灵感", "text": str(source_text or "")[:220]})
++        source = {"source": "user", "label": "用户灵感", "text": str(source_text or "")[:220]}
++        if getattr(host, "heart_origin", ""):
++            project = await host._generate_creative_project(source, require_model=True)
++        else:
++            project = await host._generate_creative_project(source)
+         if not isinstance(project, dict):
+             return None
+         async with host._data_lock:
+@@ -169,10 +175,10 @@
+     async def advance_now(self, owner: Any | None, selector: str = "") -> dict[str, Any] | None:
+         host = self._owner(owner)
+         project = self.get_project(owner, selector)
+-        if not project:
++        if not project or (selector and selector not in (project.get("id"), project.get("title"))):
+             return None
+-        project["next_advance_at"] = 0
+-        await host._maybe_advance_creative_projects()
++        if project.get("status") == "drafting":
++            await host._maybe_advance_creative_projects(project_id=project["id"])
+         return self.get_project(owner, str(project.get("id") or ""))
+ 
+ 
+@@ -184,6 +190,7 @@
+         self.context = plugin.context
+         self.data_dir = str(StarTools.get_data_dir(PLUGIN_NAME))
+         self.data_path = Path(self.data_dir) / "creative_state.json"
++        self.heart_origin = ""
+         self._data_lock = asyncio.Lock()
+         self._creative_cover_generation_locks: dict[str, asyncio.Lock] = {}
+         self._load_data()
+@@ -205,8 +212,8 @@
+         self.enable_photo_reference_image = False
+         self.photo_generation_prompt_format = "traditional"
+         self.photo_persona_reference_image_path = ""
+-        self.creative_inspiration_probability = float(value("creative_inspiration_probability", 0.2) or 0.2)
+-        self.creative_share_probability = float(value("creative_share_probability", 0.28) or 0.28)
++        self.creative_inspiration_probability = float(value("creative_inspiration_probability", 0.2))
++        self.creative_share_probability = float(value("creative_share_probability", 0.28))
+         self.creative_max_active_projects = max(1, int(value("creative_max_active_projects", 2) or 2))
+         self.creative_chars_per_session = max(120, int(value("creative_chars_per_session", 220) or 220))
+         self.creative_provider_id = str(value("CREATIVE_PROVIDER_ID", "") or "")
+@@ -284,16 +291,30 @@
+ 
+     async def _llm_call(self, prompt: str, max_tokens: int = 600, provider_id: str | None = None, **_: Any) -> str | None:
+         kwargs: dict[str, Any] = {"prompt": prompt}
+-        if provider_id:
+-            kwargs["chat_provider_id"] = provider_id
+         if max_tokens > 0:
+             kwargs["max_tokens"] = max_tokens
+         try:
++            if not provider_id and self.heart_origin:
++                provider_id = await self.context.get_current_chat_provider_id(self.heart_origin)
++            if provider_id:
++                kwargs["chat_provider_id"] = provider_id
+             response = await self.context.llm_generate(**kwargs)
+             return str(getattr(response, "completion_text", "") or "").strip() or None
+         except Exception as exc:
+             logger.warning("[ContentCompanion] 创作扩展模型调用失败: %s", str(exc)[:160])
+             return None
++
++    async def use_heart_persona(self, heart) -> None:
++        self.heart_origin = heart.origin
++        persona, data = await heart.resolve_persona(self.heart_origin, "aiocqhttp")
++        if persona != heart.persona:
++            raise ValueError("创作人格与绑定会话不一致")
++        self.bot_name = persona
++        if isinstance(data, dict):
++            prompt = data.get("system_prompt") or data.get("prompt")
++        else:
++            prompt = getattr(data, "system_prompt", "")
++        self.schedule_persona_prompt = str(prompt or "")
+ 
+     @staticmethod
+     def _get_default_persona_prompt() -> str:
+@@ -413,6 +434,7 @@
+         self.enabled = _as_bool(config.get("enabled", True), True)
+         self.host = StandaloneCreativeHost(self)
+         self.extension_api = ContentCompanionExtensionAPI(self)
++        self._creative_lock = asyncio.Lock()
+         self._migration_task: asyncio.Task | None = None
+         _active_plugin = self
+ 
+@@ -428,10 +450,10 @@
+         if not migrated:
+             self._migration_task = asyncio.create_task(self._migration_loop())
+         logger.info(
+-            "[ContentCompanion] 创作扩展已加载，页面与运行入口由陪伴主插件统一管理；旧数据迁移=%s",
++            "[ContentCompanion] 创作扩展已加载；旧数据迁移=%s",
+             "completed" if migrated else "pending",
+         )
+-        self._task = None
++        self._task = asyncio.create_task(self._heart_creative_loop())
+ 
+     def _reuse_private_companion_data(self) -> bool:
+         migration = self.config.get("migration")
+@@ -572,6 +594,53 @@
+     def _managed_by_private_companion(self) -> bool:
+         return self._host_plugin() is not None
+ 
++    def _electronic_heart_owner(self):
++        getter = getattr(getattr(self, "context", None), "get_registered_star", None)
++        if not callable(getter):
++            return None
++        star = getter("astrbot_plugin_electronic_heart")
++        heart = getattr(star, "star_cls", None) if getattr(star, "activated", False) else None
++        status = getattr(heart, "blocking_reason", None)
++        if (callable(status) and not status()
++                and self.host.data.get("electronic_heart_scope") == [heart.persona, heart.origin]):
++            return heart
++        return None
++
++    async def _heart_creative_loop(self) -> None:
++        while True:
++            await asyncio.sleep(60)
++            try:
++                if not self.enabled or not self.host.enable_creative_writing:
++                    continue
++                heart = self._electronic_heart_owner()
++                if heart is None or self._creative_lock.locked():
++                    continue
++                pending = any(row.get("status") == "drafting" and row.get("next_advance_at", 0) <= time.time()
++                              for row in self.host._creative_projects())
++                if not pending and self.host.creative_inspiration_probability <= 0:
++                    continue
++                profile = heart.store.profile(heart.persona, heart.origin) or {}
++                last_inbound = (profile.get("emotion") or {}).get("last_inbound", 0)
++                if not last_inbound or time.time() - last_inbound < self.host.idle_minutes * 60:
++                    continue
++                async with self._creative_lock:
++                    await self.host.use_heart_persona(heart)
++                    await self.host._maybe_advance_creative_projects()
++            except asyncio.CancelledError:
++                raise
++            except Exception as exc:
++                logger.warning("[ContentCompanion] 电子姬创作推进暂不可用: %s", type(exc).__name__)
++
++    async def _creative_event_access(self, event):
++        if not self.enabled or not self.host.enable_creative_writing:
++            return "创作扩展当前已关闭。", None
++        if self._managed_by_private_companion():
++            return "", None
++        heart = self._electronic_heart_owner()
++        if heart is None or not await heart.accepts_event(event):
++            return "创作入口仅在当前人格绑定的主要私聊中可用。", None
++        return "", heart
++
+     def qzone_status(self) -> dict[str, Any]:
+         host = self._host_plugin()
+         managed = host is not None
+@@ -663,11 +732,9 @@
+ 
+     @filter.command("创作")
+     async def creative_command(self, event: AstrMessageEvent):
+-        if not self._managed_by_private_companion():
+-            yield event.plain_result("请先安装并启用“我会永远陪着你”，创作能力统一在陪伴面板中管理。")
+-            return
+-        if not self.enabled:
+-            yield event.plain_result("创作扩展当前已关闭。")
++        error, heart = await self._creative_event_access(event)
++        if error:
++            yield event.plain_result(error)
+             return
+         raw = str(getattr(event, "message_str", "") or "").strip()
+         command_text = raw.split("创作", 1)[-1].strip() if "创作" in raw else ""
+@@ -678,12 +745,27 @@
+             if not argument:
+                 yield event.plain_result("请在“创作 开始”后补充一个灵感或主题。")
+                 return
+-            project = await self.extension_api.create_project(None, argument)
+-            yield event.plain_result(f"已建立创作项目《{project.get('title') if project else '未命名作品'}》。")
++            async with self._creative_lock:
++                if heart is not None:
++                    await self.host.use_heart_persona(heart)
++                project = await self.extension_api.create_project(None, argument)
++            yield event.plain_result(f"已建立创作项目《{project['title']}》。" if project else "创作模型没有返回有效立项，本次未创建作品。")
+             return
+         if action in {"续写", "推进", "继续"}:
+-            project = await self.extension_api.advance_now(None, argument)
+-            yield event.plain_result("已尝试推进最近的创作片段。" if project else "没有找到可推进的创作项目。")
++            async with self._creative_lock:
++                if heart is not None:
++                    await self.host.use_heart_persona(heart)
++                before = self.extension_api.get_project(None, argument)
++                project = await self.extension_api.advance_now(None, argument)
++            if not project:
++                message = "没有找到可推进的创作项目。"
++            elif project.get("current_chars", 0) > before.get("current_chars", 0):
++                message = f"已保存《{project['title']}》的新片段。"
++            elif project.get("status") == "finished":
++                message = f"《{project['title']}》已完成。"
++            else:
++                message = "本轮没有通过复核的新片段，已保留原有正文。"
++            yield event.plain_result(message)
+             return
+         if action in {"查看", "阅读", "读取"}:
+             project = self.extension_api.get_project(None, argument)
+@@ -720,9 +802,15 @@
+ 
+     @filter.llm_tool(name="content_companion_view_work")
+     async def content_companion_view_work(self, event: AstrMessageEvent, selector: str = "") -> str:
+-        if not self._managed_by_private_companion():
++        """读取当前会话有权访问的创作作品。
++
++        Args:
++            selector(string): 作品标题或编号，留空时读取最近作品。
++        """
++        error, _ = await self._creative_event_access(event)
++        if error:
+             return json.dumps(
+-                {"status": "unavailable", "reason": "private_companion_required"},
++                {"status": "unavailable", "reason": error},
+                 ensure_ascii=False,
+             )
+         project = self.extension_api.get_project(None, selector)
+--- a/astrbot_plugin_content_companion/creative.py
++++ b/astrbot_plugin_content_companion/creative.py
+@@ -610,7 +610,7 @@
+             return None
+         return random.choice(candidates)
+ 
+-    async def _generate_creative_project(self, source: dict[str, str]) -> dict[str, Any] | None:
++    async def _generate_creative_project(self, source: dict[str, str], *, require_model: bool = False) -> dict[str, Any] | None:
+         source_text = _single_line(source.get("text"), 220)
+         source_label = _single_line(source.get("label"), 24) or "小灵感"
+         persona_context = self._creative_persona_style_context()
+@@ -675,6 +675,8 @@
+         payload = self._extract_json_payload(text or "")
+         if not isinstance(payload, dict):
+             payload = {}
++        if require_model and not _single_line(payload.get("title"), 24):
++            return None
+         title = _single_line(payload.get("title"), 24) or random.choice(["玻璃杯里的小雨", "迟到的梦", "窗边备用宇宙"])
+         work_type = _single_line(payload.get("work_type"), 30) or "短篇小说"
+         target_chars = _safe_int(payload.get("target_chars"), random.randint(900, 2800), 300, 5200)
+@@ -1282,6 +1284,8 @@
+             prs = _safe_int(review.get("progress_score"), 8, 0, 10) if isinstance(review, dict) else 8
+             rs = _safe_int(review.get("repetition_score"), 8, 0, 10) if isinstance(review, dict) else 8
+             passed = bool(review.get("passed", True)) if isinstance(review, dict) else True
++            if getattr(self, "heart_origin", ""):
++                passed = isinstance(review, dict) and review.get("passed") is True
+             focus = _single_line(review.get("rewrite_focus"), 140) if isinstance(review, dict) else ""
+             if (
+                 cleaned
+@@ -1837,14 +1841,15 @@
+                 self._save_creative_state_sync()
+                 return dict(project)
+ 
+-    async def _maybe_advance_creative_projects(self) -> None:
++    async def _maybe_advance_creative_projects(self, *, project_id: str | None = None) -> None:
+         if not self.enable_creative_writing:
+             return
+         if self._creative_has_pending_proactive_plan():
+             return
+         if not self._bot_currently_idle_for_creative_writing():
+             return
+-        await self._maybe_start_creative_project(idle_checked=True)
++        if project_id is None:
++            await self._maybe_start_creative_project(idle_checked=True)
+         projects = self._creative_projects()
+         now = _now_ts()
+         changed = False
+@@ -1852,7 +1857,9 @@
+         for project in projects:
+             if project.get("status") != "drafting":
+                 continue
+-            if now < _safe_float(project.get("next_advance_at"), 0):
++            if project_id is not None and project_id != project.get("id"):
++                continue
++            if project_id is None and now < _safe_float(project.get("next_advance_at"), 0):
+                 continue
+             budget = int(self._creative_chars_per_session() * random.uniform(0.72, 1.18))
+             budget = max(60, min(1200, budget))

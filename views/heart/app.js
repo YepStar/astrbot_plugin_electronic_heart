@@ -1,4 +1,5 @@
 import {createCreative} from './creative.js'
+import {createCompanionReview} from './companion-review.js'
 import {createDiary} from './diary.js'
 import {button, dataOf, element} from './ui.js'
 import {renderStatistics} from './statistics.js'
@@ -7,6 +8,8 @@ import {createWardrobe} from './wardrobe.js'
 const get = id => document.getElementById(id)
 const bridge = window.AstrBotPluginView || window.AstrBotPluginPage
 const diary = createDiary(get('records'), bridge)
+const companionReview = createCompanionReview(get('agreements'), get('style-review'), (payload, message, beforeRender) =>
+  action(() => bridge.apiPost('page/review', payload), {message, beforeRender}))
 const creative = createCreative(get('pane-creative'), bridge, (persona, settings) => {
   if (state?.persona === persona) state.settings.creative = settings
   if (drafts.has(persona)) drafts.get(persona).creative = structuredClone(settings)
@@ -16,7 +19,7 @@ const labels = {
   social: '社交', fatigue: '疲惫', intimacy: '亲密', stress: '压力', joy: '喜悦',
   expectation: '期待', blame: '责怪', doubt: '怀疑',
 }
-const agendaLabels = {planned: '待执行', in_progress: '进行中', completed: '已完成', partial: '部分完成', unconfirmed: '暂无完成回执'}
+const agendaLabels = {planned: '待执行', in_progress: '进行中', completed: '已完成', partial: '部分完成', unconfirmed: '暂无完成回执', simulating: '虚拟进行中', simulated: '虚拟已完成'}
 const outcomeLabels = {completed: '有实际浏览记录', empty: '未浏览到有效内容', interrupted: '中断', failed: '执行失败', running: '进行中'}
 const activityKinds = {routine: '日常', rest: '休息', reflection: '独处复盘', browse: '浏览'}
 const receiptNames = {reserved: '等待发送', archived: '已发送并归档', delivered: '已发送，待归档', unconfirmed: '送达待确认'}
@@ -182,7 +185,6 @@ function updateHeart(data) {
   reasons.hidden = !heart.doubt_reasons.length
   reasons.replaceChildren(...heart.doubt_reasons.map(row => compactEntry('div', row.reason, `${stamp(row.at)} · ${row.delta > 0 ? '+' : ''}${row.delta}`)))
   fillList(get('thoughts'), heart.thoughts.map(row => compactEntry('li', row.text || row.label, [row.hint, `保留至 ${stamp(row.expires)}`].filter(Boolean).join(' · '))), '目前没有待满足的念头。')
-  fillList(get('agreements'), heart.agreements.map(topic => compactEntry('div', topic)), '', '未完约定')
   fillList(get('recent-thoughts'), heart.recent_thoughts.map(row => compactEntry('div', row.text, stamp(row.at))), '', '最近完成的念头')
 
   if (!heart.changes.length) {
@@ -248,6 +250,8 @@ function updateSchedule(data) {
       description.append(element('small', 'muted', [evidence.title,
         evidence.observed_count > 0 ? `已浏览 ${evidence.observed_count} 条` : outcomeLabels[evidence.outcome]].filter(Boolean).join(' · ')))
     }
+    const virtualEnd = slot.reconciliation?.simulation?.ended_at
+    if (virtualEnd) description.append(element('small', 'muted', `虚拟日程回执 · ${stamp(virtualEnd)} 完成`))
     const start = slot.carried ? '00:00' : slot.start
     const end = !slot.carried && slot.end < slot.start ? `次日 ${slot.end}` : slot.end
     row.append(element('div', 'slot-time', `${start} — ${end}`), description)
@@ -282,11 +286,11 @@ function updateRecords(data) {
   const proactiveReason = data.availability === '已启用' ? proactive.reason : data.availability
   factList(get('proactive-overview'), [
     ['今日触达', `${proactive.used} / ${proactive.limit}`],
-    ['最近尝试', stamp(proactive.last)],
+    ['上次主动尝试', stamp(proactive.last)],
     ['当前状态', proactiveReason],
     ...(proactive.motive ? [['主动动机', proactive.motive]] : []),
     ...(data.proactive_status ? [['发送回执', receiptNames[data.proactive_status] || data.proactive_status]] : []),
-    ...(proactive.ready_at && !proactive.awaiting ? [['等待期结束', stamp(proactive.ready_at)]] : []),
+    ...(proactive.ready_at && data.availability === '已启用' ? [['下次可检查', stamp(proactive.ready_at)]] : []),
   ])
   factList(get('injection-log'), [
     ['作用范围', data.settings.scope.owner_umo ? '此人格的绑定私聊' : '尚未绑定私聊'],
@@ -550,6 +554,7 @@ function render(data, forceEditor = false) {
   diary.update(data)
   if (data.persona) {
     updateHeart(data)
+    companionReview.update(data)
     updateSchedule(data)
     updateRecords(data)
     if (currentTab === 'creative') creative.open(data.persona)
@@ -577,7 +582,7 @@ async function action(request, {message, schedule = false, renderOptions = false
     const data = dataOf(await request())
     if (beforeRender) beforeRender()
     render(data, renderOptions)
-    if (schedule) scheduleNotice('今日日程已更新。固定事项和实际活动回执已保留。')
+    if (schedule) scheduleNotice('后续日程已更新。固定事项、已开始的安排和回执已保留。')
     else if (message) feedback(message)
   } catch (error) {
     if (schedule) scheduleNotice(error.message || '生成失败', true)

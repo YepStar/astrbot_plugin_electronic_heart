@@ -20,9 +20,10 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import AssistantMessageSegment, TextPart, dump_messages
 from astrbot.api.web import json_response, request as web_request
 
-from . import itinerary
+from . import itinerary, scene_memory
 from .activity import active_activity, close_day, observe_activity
-from .agenda import coordination, reconcile
+from .agenda import coordination, current_occurrence, reconcile
+from .agreements import agreement_hint, change_agreement
 from .companionship import advance_meals, display_diagnostic, foreign_dialogue, life_hint
 from .continuity import (
     keep_turn, life_summary, note_user_intent,
@@ -45,13 +46,14 @@ from .life import choose_activity, validate_plan
 from .life_records import conversation_receipts, diary_hint
 from .media import read_media
 from .meals import display_feedback, feedback_hint, observe_feedback, persona_food_hint
-from .memo import change as change_memo, notes
+from .memo import change as change_memo, notes, wakeup_due
 from .operation_stats import count_usage, statistics
 from .panel import EXPRESSION_GROUPS, STAGE_LABELS, STAGES, panel_emotion, panel_proactive, panel_schedule
 from .profiles import Profiles, SCHEMA, clean_settings
 from .runtime import Runtime, parse_object
 from .state import State
-from .temporal import calendar_context, routine_exception
+from .style_review import change_style, review_view, style_hint
+from .temporal import calendar_context, routine_exception, spoken_clock
 from .wardrobe import choose_outfit, records
 from .wardrobe_preview import wardrobe_paths, wardrobe_thumbnail
 from .weather import Weather, context as weather_context
@@ -106,6 +108,7 @@ class ElectronicHeart(Star):
         context.register_web_api(f"/{NAME}/page/schedule", self.page_schedule, ["POST"], "重新生成今日日程")
         context.register_web_api(f"/{NAME}/page/diary", self.page_diary, ["POST"], "解锁私密日记")
         context.register_web_api(f"/{NAME}/page/records", self.page_records, ["POST"], "管理私密记录")
+        context.register_web_api(f"/{NAME}/page/review", self.page_review, ["POST"], "管理约定与表达审核")
         context.register_web_api(f"/{NAME}/page/creative", self.page_creative, ["POST"], "创作书柜")
         context.register_web_api(f"/{NAME}/page/wardrobe-image", self.page_wardrobe_image, ["POST"], "查看衣柜素材")
 
@@ -194,7 +197,7 @@ class ElectronicHeart(Star):
         options = self.config.get("continuity", {})
         food = persona_food_hint(profile, now) if options.get("meals") and options.get("meal_feedback") else ""
         return "\n".join((calendar_context(now), world_context({**world, "owner": ""}, excerpts),
-                          life, life_summary(profile), food))
+                          life, life_summary(profile, now), food))
 
     async def read_recent(self, *, timestamps=True, text_limit=600):
         manager = self.context.conversation_manager
@@ -421,6 +424,43 @@ class ElectronicHeart(Star):
             return json_response({"status": "error", "message": "人格或日期已变化，请刷新后重新生成"}, status_code=409)
         return await self.page_state()
 
+    async def page_review(self):
+        data = await web_request.json()
+        if not isinstance(data, dict) or data.get("section") not in ("agreement", "style"):
+            return json_response({"status": "error", "message": "无效的审核请求"}, status_code=400)
+        async with self.lock:
+            if (not self.persona or not self.origin or data.get("persona") != self.persona
+                    or type(data.get("generation")) is not int or data["generation"] != self.generation):
+                return json_response({"status": "error", "message": "人格或绑定私聊已变化，请刷新"}, status_code=409)
+            profile = self.store.profile(self.persona, self.origin, create=True)
+            try:
+                if data["section"] == "agreement":
+                    rows, index, row = change_agreement(profile, data, time.time())
+                    previous = rows[index]
+                    rows[index] = row
+                    try:
+                        self.store.save()
+                    except OSError:
+                        rows[index] = previous
+                        raise
+                else:
+                    changes = change_style(profile, data, time.time())
+                    previous = profile.get("expression_review")
+                    profile["expression_review"] = changes
+                    try:
+                        self.store.save()
+                    except OSError:
+                        if previous is None:
+                            profile.pop("expression_review", None)
+                        else:
+                            profile["expression_review"] = previous
+                        raise
+            except ValueError as exc:
+                return json_response({"status": "error", "message": str(exc)}, status_code=400)
+            except OSError:
+                return json_response({"status": "error", "message": "无法保存，请检查插件数据目录"}, status_code=500)
+        return await self.page_state()
+
     async def page_diary(self):
         request = await web_request.json()
         persona, origin, generation = self.persona, self.origin, self.generation
@@ -575,6 +615,7 @@ class ElectronicHeart(Star):
         now = datetime.now(BEIJING)
         slots = self.runtime.slots(data)
         plan = choose_activity(slots, now, snapshot["activity_preference"])
+        occurrence = current_occurrence(plan, now)
         relationship = config.get("relationship", {})
         stage = relationship.get("stage") or ""
         generated = data.get("generated_plan", {})
@@ -585,18 +626,22 @@ class ElectronicHeart(Star):
         if past is not None:
             slots = [*past, *[{**slot, "date": now.date().isoformat()} for slot in slots
                                if slot.get("date") in ("", now.date().isoformat())]]
-        agenda, unmatched = reconcile(slots, data.get("activities", []), now)
-        statuses = {(row["day"], row["slot"]["id"], row["slot"]["title"]): row for row in agenda}
+        simulation = data.get("agenda_simulation", {})
+        agenda, unmatched = reconcile(slots, data.get("activities", []), now, simulation=simulation)
+        def status_key(day, slot):
+            return day, *(slot[key] for key in ("id", "title", "kind", "start", "end", "fixed"))
+
+        statuses = {status_key(row["day"], row["slot"]): row for row in agenda}
         for row in today:
-            key = (previous if row["carried"] else now.date().isoformat(), row["id"], row["title"])
+            key = status_key(previous if row["carried"] else now.date().isoformat(), row)
             row["reconciliation"] = {k: v for k, v in statuses.get(key, {}).items()
-                                     if k in ("status", "coverage", "evidence")}
+                                     if k in ("status", "coverage", "evidence", "simulation")}
         history = []
         for day, dated in sorted(saved_days.items(), reverse=True):
             if day >= now.date().isoformat():
                 continue
             rows, _ = reconcile(dated, data.get("activities", []), now, days=0,
-                                target_day=datetime.fromisoformat(day).date())
+                                target_day=datetime.fromisoformat(day).date(), simulation=simulation)
             history.append({"date": day, "items": [{"title": row["slot"]["title"], "start": row["slot"]["start"],
                                                      "end": row["slot"]["end"], "status": row["status"]}
                                                     for row in rows]})
@@ -628,6 +673,8 @@ class ElectronicHeart(Star):
             "relationship_stages": STAGES,
             "emotion": snapshot,
             "heart_panel": heart_panel,
+            "style_review": review_view(data),
+            "review_generation": generation,
             "expression_groups": EXPRESSION_GROUPS,
             "suggested_activity": plan,
             "schedule": slots,
@@ -636,7 +683,7 @@ class ElectronicHeart(Star):
             "unmatched_activities": [row for row in unmatched if row.get("updated_at", "").startswith(now.date().isoformat())][-25:],
             "today": now.date().isoformat(),
             "generated_at": generated.get("updated_at") if generated.get("date") == now.date().isoformat() else None,
-            "refinement": data.get("refinements", {}).get(f"{now.date()}:{plan['id']}") if plan else None,
+            "refinement": data.get("refinements", {}).get(f"{occurrence['day']}:{plan['id']}") if occurrence else None,
             "activity": active_activity(data, now),
             "conversation_activities": [row for row in data.get("activities", [])
                                         if row.get("source") == "conversation"
@@ -650,7 +697,8 @@ class ElectronicHeart(Star):
                 "life_sections": len(data.get("life_archive", {})),
             },
             "proactive_status": (data.get("proactive_delivery") or {}).get("status", ""),
-            "proactive_panel": panel_proactive(data, self.runtime.proactive_settings(), now),
+            "proactive_panel": panel_proactive(data, self.runtime.proactive_settings(), now, occurrence=occurrence,
+                                               weather=config.get("weather"), emotion=snapshot),
             "statistics": statistics(data, self.runtime.proactive_settings(), now),
             "knowledge_sources": len(self.config.get("worldbook", {}).get("sources", "").split()),
         }}
@@ -731,6 +779,66 @@ class ElectronicHeart(Star):
             event.message_str = event.message_obj.message_str = merged
             event.message_obj.message = [Plain(merged)]
 
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=10900)
+    async def create_wakeup_reminder(self, event: AstrMessageEvent):
+        parts = event.get_messages()
+        if (event.is_stopped() or event.get_platform_name() != "aiocqhttp"
+                or not parts or not all(isinstance(part, Plain) for part in parts)):
+            return
+        text = str(event.message_str or "")
+        now = datetime.now(BEIJING)
+        error = ""
+        try:
+            due = wakeup_due(text, now)
+        except ValueError as exc:
+            due, error = None, str(exc)
+        if not (due or error):
+            return
+        generation = self.generation
+        if not await self.accepts_event(event) or generation != self.generation or event.is_stopped():
+            return
+        async with self.lock:
+            if generation != self.generation:
+                return
+            settings = self.runtime.proactive_settings()
+            if error:
+                reply = error
+            elif not settings.get("enabled") or not settings.get("reminder_candidate", True):
+                reply = "QQ 提醒现在关着，这次没设上。"
+            else:
+                message_id = str(event.message_obj.message_id or id(event))
+                request_id = hashlib.sha256(f"{self.origin}/{message_id}".encode()).hexdigest()
+                profile = self.store.profile(self.persona, self.origin, create=True)
+                existing = next((row for row in notes(profile)
+                                 if row.get("qq_request_id") == request_id), None)
+                try:
+                    if existing:
+                        due = datetime.fromtimestamp(existing["due_at"], BEIJING)
+                    else:
+                        previous = profile.get("memo_notes")
+                        change_memo(profile, {
+                            "action": "save", "title": "起床啦", "content": text,
+                            "due_at": due.timestamp(), "repeat": "none", "remind_enabled": True,
+                        }, now.timestamp(), qq_request_id=request_id)
+                        try:
+                            self.store.save()
+                        except (OSError, ValueError):
+                            if previous is None:
+                                profile.pop("memo_notes", None)
+                            else:
+                                profile["memo_notes"] = previous
+                            raise
+                except (OSError, ValueError) as exc:
+                    logger.warning("Could not save QQ wake-up reminder: %s", type(exc).__name__)
+                    reply = "这次没能把提醒存下来，没设上。"
+                else:
+                    days = (due.date() - now.date()).days
+                    day = {0: "今天", 1: "明天", 2: "后天"}.get(days, f"{due.month}月{due.day}日")
+                    when = (day + spoken_clock(due.hour, due.minute)).replace("明天早上", "明早")
+                    reply = f"好呀，{when}叫你起床。"
+        event.stop_event()
+        yield event.plain_result(reply)
+
     @filter.on_llm_request(priority=260000)
     async def open_private_turn(self, event, request):
         if (event.get_extra(KEY) or self.blocking_reason() or event.get_group_id()
@@ -786,8 +894,19 @@ class ElectronicHeart(Star):
                     request.extra_user_content_parts.append(TextPart(text="【短期行程】" + facts).mark_as_temp())
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("PrivateTurn itinerary lookup failed")
+        try:
+            scene = await asyncio.to_thread(scene_memory.recall, self.conversation_db,
+                                            request.conversation.cid, self.origin,
+                                            datetime.now(BEIJING), turn.text, turn.focus)
+            if scene:
+                request.extra_user_content_parts.append(
+                    TextPart(text="【短期互动场景】" + scene).mark_as_temp()
+                )
+        except (OSError, ValueError, sqlite3.Error):
+            logger.warning("PrivateTurn scene lookup failed")
         decision = event.get_extra("_intent_bridge_route") or {}
         planned = [call["name"] for call in decision.get("calls", [])]
+        planned.extend(event.get_extra("_intent_bridge_room_queue_tools", ()))
         # Fail closed on a malformed third-party schema. Do not expose the unbounded archive.
         request.contexts = turn.history
         try:
@@ -860,6 +979,7 @@ class ElectronicHeart(Star):
         turn = event.get_extra(KEY)
         life_requested = bool(LIFE.search(text))
         activity = choose_activity(self.runtime.slots(profile), now, snapshot["activity_preference"])
+        occurrence = current_occurrence(activity, now)
         cycle_hint = ""
         if cycle:
             cycle_hint = cycle["guidance"]
@@ -891,7 +1011,7 @@ class ElectronicHeart(Star):
         if recent_topics:
             limits += "\n最近已经聊过的话题：" + "、".join(recent_topics)
         schedule = f"当前日程安排：{activity['title']}。这是计划，实际发生以本轮证据为准。" if activity else ""
-        if activity and (detail := profile.get("refinements", {}).get(f"{now.date()}:{activity['id']}")):
+        if occurrence and (detail := profile.get("refinements", {}).get(f"{occurrence['day']}:{activity['id']}")):
             schedule += f"活动细化建议：{detail['detail']}。地点候选：{detail['location']}。"
         observed = active_activity(profile, now)
         actual = f"已有活动回执：{observed['title']}。" if observed else ""
@@ -903,7 +1023,7 @@ class ElectronicHeart(Star):
         if life_requested:
             details.extend([actual, schedule, self._routines(now), calendar_context(now),
                             life_hint(profile, now.date().isoformat(), now, continuity),
-                            life_summary(profile), lived])
+                            life_summary(profile, now), lived])
         if not turn or turn.recall:
             details.extend([user, limits, diary_hint(profile, now.date()) if continuity.get("diary_derivatives") else ""])
         if continuity.get("meals") and continuity.get("meal_feedback") and re.search("吃|喝|菜|饭|餐", text):
@@ -920,8 +1040,8 @@ class ElectronicHeart(Star):
             f"主要用户边界：{rel.get('boundaries') or '遵守当前人格与会话边界'}。\n"
             f"心情：{snapshot['mood']}，互动状态：{snapshot['mode_label']}。{TONE[snapshot['mode']]}。\n"
             + "\n".join(filter_text for filter_text in (
-                STYLE, instruction(self.disabled_emotions()), cycle_hint,
-                weather_context(forecast) if forecast else "",
+                STYLE, instruction(self.disabled_emotions()), cycle_hint, style_hint(profile) if not life_requested else "",
+                weather_context(forecast) if forecast else "", agreement_hint(profile, now.timestamp()),
                 *details) if filter_text)
         )
         async with self.lock:

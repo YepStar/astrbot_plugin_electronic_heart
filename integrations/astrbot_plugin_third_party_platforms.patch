@@ -1,0 +1,89 @@
+--- a/astrbot_plugin_third_party_platforms/main.py
++++ b/astrbot_plugin_third_party_platforms/main.py
+@@ -65,7 +65,7 @@
+         self.browsing.life=self.life
+         self.inbox.moderation=BiliModeration(self)
+         self.scheduler=Scheduler(self.store,self.registry,self.executor,{'browse':self.browse_task,'listen':self.listen,'dynamic':self.life.publish_dynamic})
+-        self.daily_planner=DailyPlanner(self.store,self.generate,config,time.time)
++        self.daily_planner=DailyPlanner(self.store,self.generate,config,time.time,heart_mood=self.heart_mood)
+         self.task=None;self.background=[];self.api_lock=asyncio.Lock();self.closed=False
+         context.register_web_api(f'/{NAME}/page/state',self.api_state,['GET'],'Third-party state')
+         context.register_web_api(f'/{NAME}/page/action',self.api_action,['POST'],'Third-party actions')
+@@ -143,6 +143,20 @@
+         if not result:
+             raise RuntimeError("summary_card_unconfirmed")
+         await self.archive_private_delivery(umo, text + "\n[随消息发送了一张摘要卡片]")
++
++    def heart_for(self, platform, account):
++        star = self.context.get_registered_star("astrbot_plugin_electronic_heart")
++        host = getattr(star, "star_cls", None) if getattr(star, "activated", True) else None
++        options = self.config.get("platforms", {}).get(platform, {}).get("accounts", {}).get(account, {})
++        if host and callable(getattr(host, "blocking_reason", None)) and not host.blocking_reason():
++            if options.get("owner_umo") == host.origin:
++                return host
++        return None
++
++    def heart_mood(self, platform, account):
++        heart = self.heart_for(platform, account)
++        snapshot = heart.get_emotion_snapshot(heart.persona) if heart else None
++        return snapshot.get("activity_preference") if snapshot else None
+ 
+     async def archive_private_delivery(self, umo, text):
+         """Archive delivered text as the bot's own message in the recipient session.
+--- a/astrbot_plugin_third_party_platforms/core/daily_planner.py
++++ b/astrbot_plugin_third_party_platforms/core/daily_planner.py
+@@ -8,7 +8,8 @@
+ from .reading import parse_object
+ 
+ class DailyPlanner:
+-    def __init__(self,store,generate,config,clock):
++    def __init__(self,store,generate,config,clock,heart_mood=None):
++        self.heart_mood = heart_mood
+         self.store,self.generate,self.config,self.clock=store,generate,config,clock
+         self.lock=asyncio.Lock()
+     async def ensure(self,candidates):
+@@ -50,6 +51,10 @@
+         self.store.set_setting('plan:'+str(day),{'fingerprint':fingerprint,'complete':False,'attempts':attempt,'at':now})
+         def apply(tasks):
+             return self.store.apply_daily_plan(str(day),fingerprint,tasks,self.clock(),round_limit=maximum,day_start=day_start,day_end=day_end,remaining_only=force)
++        moods = {f"{provider}:{account}": self.heart_mood(provider, account)
++                 for provider, account in candidates} if self.heart_mood else {}
++        if moods and all(mood == "quiet" for mood in moods.values()):
++            remaining = min(remaining, 1)
+         if not candidates or remaining==0 or not intervals:
+             return apply([])
+         try:
+@@ -60,9 +65,9 @@
+             allocations=[choose_provider(candidates,prefs,datetime.fromtimestamp(w['start'],zone).hour,
+                 f'{day}:{w["source_window"]}:{w["source_slot"]}'+(':'+nonce if nonce else ''),exploration,weights=weights) for w in intervals]
+             raw=await self.generate('daily_plan',{
+-                'instruction':'Choose zero or more sessions within supplied remaining allowed windows, at most max_sessions, and at most ONE session for each candidate round window_index. A user permission window may contain MULTIPLE rounds: candidates with the same source_window but different round indices are independent choices; do not restrict to one round per source_window. Return JSON only {"sessions":[{"provider":str,"account":str,"window_index":int}]}. No minimum quota. Existing executed/ongoing/manual events are protected and count against the daily round limit. Completed events consume budget but do not occupy future free time. Respect manual cancellations and account permissions. Overlapping platforms are allowed. The host allocates platforms using optional user relative weights (0 excludes automatic planning); unspecified weights use learned time-of-day preferences. Never invent completed activity.',
++                'instruction':'Choose zero or more sessions within supplied remaining allowed windows, at most max_sessions, and at most ONE session for each candidate round window_index. A user permission window may contain MULTIPLE rounds: candidates with the same source_window but different round indices are independent choices; do not restrict to one round per source_window. Return JSON only {"sessions":[{"provider":str,"account":str,"window_index":int}]}. No minimum quota. Existing executed/ongoing/manual events are protected and count against the daily round limit. Completed events consume budget but do not occupy future free time. Respect manual cancellations and account permissions. Overlapping platforms are allowed. The host allocates platforms using optional user relative weights (0 excludes automatic planning); unspecified weights use learned time-of-day preferences. Never invent completed activity. When browsing_preferences provides a preference, choose shorter and fewer sessions for quiet, and favor varied permitted options for explore.',
+                 'candidates':candidates,'windows':[{'start':w['start'],'end':w['end'],'source_window':w['source_window'],'start_time':datetime.fromtimestamp(w['start'],zone).isoformat(),'end_time':datetime.fromtimestamp(w['end'],zone).isoformat(),'preferred_provider':allocations[i][0],'preferred_account':allocations[i][1]} for i,w in enumerate(intervals)],
+-                'max_sessions':min(remaining,len(intervals)),'activity_level':activity,'learned':prefs,'platform_weights':weights,
++                'max_sessions':min(remaining,len(intervals)),'activity_level':activity,'browsing_preferences':moods,'learned':prefs,'platform_weights':weights,
+                 'manual_overrides':[t for t in existing if t['pinned']],'protected_events':protected,'exploration_ratio':exploration})
+             sessions=parse_object(raw).get('sessions')
+             if not isinstance(sessions,list) or len(sessions)>remaining:raise ValueError('invalid_model_plan')
+--- a/astrbot_plugin_third_party_platforms/core/bili_life.py
++++ b/astrbot_plugin_third_party_platforms/core/bili_life.py
+@@ -50,9 +50,18 @@
+         except (AttributeError,RuntimeError,TypeError):return None
+     async def activity(self,account,task,phase,*,ended=False):
+         if not self.options(account).get('life',{}).get('activity_sync'):return
++        key='third-party:bilibili:'+str(task['id'])
++        lookup = getattr(self.host, "heart_for", None)
++        heart = lookup("bilibili", account) if callable(lookup) else None
++        if heart:
++            stage = "ended" if ended else "started"
++            info = dict(source="bilibili", activity_id=key, kind="browse", title="在 B 站浏览内容", shareable=phase == "finished")
++            added = await heart.notify_external_activity(heart.persona, stage=stage, **info)
++            if not added and not ended:
++                await heart.notify_external_activity(heart.persona, stage="updated", **info)
++            return
+         api=self.companion_api()
+         if not api:return
+-        key='third-party:bilibili:'+str(task['id'])
+         try:
+             if ended:api.notify_external_activity_ended(key);return
+             route=self.options(account).get('owner_umo','')

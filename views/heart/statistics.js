@@ -18,6 +18,7 @@ const sources = {
   creative: '创作分享', reminder: '便签', weather: '天气', schedule: '日程', story: '剧情', diary: '日记',
   activity: '活动', meal_care: '饭点关心', open_loop: '未完话题',
 }
+const lanes = {ordinary: '普通主动', reminder: '便签提醒', weather: '天气提醒'}
 
 function card(title) {
   const box = element('section', 'card')
@@ -84,7 +85,12 @@ export function renderStatistics(root, stats, proactive) {
     item.append(element('span', 'muted', label), element('strong', '', value))
     metrics.append(item)
   }
-  overview.append(metrics, chart(stats.contacts, [['sent', '已送达'], ['uncertain', '待确认'], ['blocked', '拦截或暂缓']]))
+  overview.append(metrics)
+  const pending = Object.entries(proactive.waits || {})
+  if (pending.length) overview.append(table(['等待中的触达', '原因', '下次可检查'], pending.map(([lane, wait]) => [
+    lanes[lane], wait.reason, wait.retry_at ? time.format(new Date(wait.retry_at * 1000)) : '—',
+  ])))
+  overview.append(chart(stats.contacts, [['sent', '已送达'], ['uncertain', '待确认'], ['blocked', '候选拦截或暂缓']]))
   const usage = card('模型用量 · 最近 7 天')
   usage.append(element('p', 'muted', '统计由电子姬发起的模型调用。Token 以提供方实际返回为准，缓存量包含在输入量内。'))
   const days = stats.days.map(day => ({day, input: 0, output: 0}))

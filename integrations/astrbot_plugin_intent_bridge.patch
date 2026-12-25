@@ -1,0 +1,32 @@
+--- a/astrbot_plugin_intent_bridge/main.py
++++ b/astrbot_plugin_intent_bridge/main.py
+@@ -153,6 +153,11 @@
+             pass
+         try:
+             provider = await self.context.get_using_tts_provider_async(event.unified_msg_origin)
++            heart = await plugin_for(self.context, event, "astrbot_plugin_electronic_heart")
++            voice_available = getattr(heart, "voice_available", None)
++            if callable(voice_available) and await voice_available(event):
++                status.update(voice_reply=True, reply_owner="electronic_heart")
++                return status
+             companion = await plugin_for(self.context, event, 'astrbot_plugin_private_companion')
+             setting = getattr(companion, '_tts_setting', None)
+             companion_enabled = bool(
+@@ -169,6 +174,17 @@
+         except Exception:
+             pass
+         return status
++
++    async def route_expression_meme(self, event, meaning):
++        if not self.allowed(event) or not isinstance(meaning, str) or not meaning.strip():
++            return "本轮未授权语义表情。"
++        if "search_memes" in self.config.get("disabled_tools", []):
++            return "语义表情工具已在意图面板停用。"
++        manager = await plugin_for(self.context, event, "meme_manager")
++        search = getattr(manager, "search_memes_tool", None)
++        if not callable(search):
++            return "当前会话没有可用的表情包管理器。"
++        return await search(event, meaning.strip()[:160])
+ 
+     async def route_tools(self, event, req):
+         """Only use the native request toolset and active session plugin policy."""

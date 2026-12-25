@@ -79,6 +79,10 @@ p, dd, label { line-height: 1.5; }
 .drive-fill { display: block; width: var(--value); height: 100%; border-radius: inherit; background: var(--accent); }
 .drive-base { position: absolute; left: var(--baseline); top: -3px; width: 2px; height: calc(100% + 6px); background: var(--ink); opacity: .65; }
 .drive output { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+@media (min-width: 651px) {
+  #pane-heart > .split > .card { align-self: stretch; grid-template-rows: auto 1fr; }
+  #pane-heart > .split .drives { align-content: space-between; }
+}
 .rings { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .35rem; }
 .metric { display: grid; justify-items: center; gap: .34rem; color: var(--muted); text-align: center; font-size: .85rem; }
 .metric-ring {
@@ -93,6 +97,7 @@ p, dd, label { line-height: 1.5; }
 .compact-item small, .entry small, .slot-meta { color: var(--muted); }
 .compact-item strong, .compact-item small { display: block; }
 .compact-item small { margin-top: .15rem; }
+.review-actions, .review-editor { margin-top: .5rem; }
 .subheading { margin: .45rem 0 .35rem; }
 .entry p, .record-body { white-space: pre-wrap; }
 .entry header { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; }

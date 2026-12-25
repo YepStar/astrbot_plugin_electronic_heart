@@ -5,6 +5,25 @@ from .proactive_motive import waiting as motive_waiting
 
 EXPLICIT = {"reminder", "weather"}
 CONFIRMED = {"delivered", "archived"}
+LEGACY_WAIT_REASONS = {
+    "当前不在允许触达的时段", "私聊空闲期未到", "最短触达间隔未到", "未回应降速中", "已达到每日触达上限",
+    "主动私聊已关闭", "上一条已送达，等待归档", "等待用户回应或确认上一条送达", "等待合适的时机",
+    "当前心境偏向安静，暂缓普通主动", "暂无可用候选", "此候选已有发送记录", "近两天内已经触达过相似话题",
+}
+
+
+def legacy_wait(row):
+    reason = row.get("reason", "")
+    return row.get("status") == "blocked" and (reason in LEGACY_WAIT_REASONS
+                                               or reason.startswith("连续 ") and reason.endswith(" 次未回应，等待新消息"))
+
+
+def last_contact_at(profile):
+    current = profile.get("proactive_delivery") or {}
+    if current.get("started_at"):
+        return current["started_at"]
+    return max((row.get("started_at") or 0 for row in profile.get("proactive_receipts", [])
+                if row.get("status") in CONFIRMED | {"reserved", "unconfirmed"}), default=0)
 
 
 def unanswered(profile, settings):
@@ -63,7 +82,7 @@ def statistics(profile, settings, now):
              for day in days for task, providers in history.get(day, {}).items()
              for provider, row in providers.items()]
     contacts = profile.get("proactive_receipts", [])
-    audit_rows = [row for row in profile.get("proactive_audit", []) if row["day"] >= first]
+    audit_rows = [row for row in profile.get("proactive_audit", []) if row["day"] >= first and not legacy_wait(row)]
     count, multiplier, paused = unanswered(profile, settings)
     return {
         "days": days, "usage": usage, "audit": list(reversed(audit_rows[-200:])),

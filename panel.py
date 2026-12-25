@@ -1,12 +1,14 @@
 """Presentation data for the authenticated management panel."""
 from datetime import timedelta
 
+from .agreements import agreements
 from .emotion import TICK_SECONDS
 from .expression import EVENT_LABELS, LABELS, MOODS
 from .fish_heart import doubt, thought_engine
 from .fish_heart.rules import BASELINE, MODE_CN
-from .proactive_motive import REASONS as MOTIVE_REASONS, match as motive_matches, waiting as motive_waiting
-from .operation_stats import unanswered
+from .proactive_gate import contact_lanes, ordinary_quiet
+from .proactive_motive import REASONS as MOTIVE_REASONS, match as motive_matches
+from .operation_stats import last_contact_at, unanswered
 from .runtime import selection
 
 # Keep the order and legacy identifiers used by AI Companion imports.
@@ -78,10 +80,6 @@ def panel_emotion(profile, snapshot, now):
     last_tick = state.get("last_tick", 0)
     next_decay = last_tick + (int((stamp - last_tick) // TICK_SECONDS) + 1) * TICK_SECONDS if last_tick else 0
     recent_doubt = doubt.prune_doubt_log(state.get("doubt_log"), now_ts=stamp)[-3:][::-1]
-    agreements = [
-        item for item in (*profile.get("open_loops", []), *profile.get("user_archive", {}).get("owner", {}).get("open_loops", []))
-        if isinstance(item, dict) and item.get("status") in {"open", "pending"}
-    ]
     return {
         "baseline": BASELINE,
         "metrics": {
@@ -95,36 +93,33 @@ def panel_emotion(profile, snapshot, now):
         "last_blame": blame,
         "next_decay": next_decay,
         "thoughts": thoughts, "recent_thoughts": rewards, "changes": changes,
-        "agreements": list(dict.fromkeys(
-            str(item.get("topic") or item.get("summary") or "").strip()[:180]
-            for item in agreements if item.get("topic") or item.get("summary")
-        ))[-8:][::-1],
+        "agreements": agreements(profile)[:30],
         "recent_turns": list(reversed(profile.get("turn_context", [])[-10:])),
         "last_injection": profile.get("last_injection", 0),
     }
 
 
-def panel_proactive(profile, settings, now):
+def panel_proactive(profile, settings, now, *, occurrence=None, weather=None, emotion=None):
     inbound = (profile.get("emotion") or {}).get("last_inbound", 0)
     receipt = profile.get("proactive_delivery") or {}
-    started = receipt.get("started_at", 0)
-    archived = receipt.get("status") in {"delivered", "archived"}
+    started = last_contact_at(profile)
     receipts = profile.get("proactive_receipts") or ([receipt] if receipt else [])
     today = now.date().isoformat()
     used = sum(row.get("day") == today for row in receipts)
-    idle_until = inbound + 60 * max(30, settings["idle_minutes"]) if inbound else 0
-    count, multiplier, paused = unanswered(profile, settings)
-    gap_until = started + 60 * settings["minimum_gap"] * multiplier if started else 0
-    ready_at = max(idle_until, gap_until)
-    source, reason = selection(profile, now, settings)
-    if source:
-        reason = "有待复核的选题"
-    elif settings.get("persona_motive") and motive_waiting(profile, now):
-        ready_at = max(ready_at, profile["proactive_motive"]["retry_at"])
+    count, multiplier, _ = unanswered(profile, settings)
+    lanes = contact_lanes(profile, now, settings, weather or {}, quiet=ordinary_quiet(emotion or {}))
+    ordinary = lanes.get("ordinary")
+    if ordinary:
+        reason = ordinary.reason
+    else:
+        source, reason = selection(profile, now, settings, occurrence=occurrence)
+        if source:
+            reason = "有待复核的选题"
     motive = profile.get("proactive_motive", {})
     motive_label = (MOTIVE_REASONS.get(motive.get("reason"), "")
                     if settings.get("persona_motive") and motive_matches(motive, today, inbound) else "")
     return {"used": used, "limit": settings["daily_limit"], "reason": reason, "motive": motive_label,
-            "last": started, "ready_at": ready_at, "unanswered": count, "multiplier": round(multiplier, 2),
-            "awaiting": paused or bool(inbound and started >= inbound and not archived
-                                       and receipt.get("status") in {"reserved", "unconfirmed"})}
+            "last": started, "ready_at": ordinary.retry_at if ordinary else None,
+            "waits": {lane: {"reason": wait.reason, "retry_at": wait.retry_at}
+                      for lane, wait in lanes.items() if wait is not None},
+            "unanswered": count, "multiplier": round(multiplier, 2)}

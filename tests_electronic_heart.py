@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+from .agenda import current_occurrence
 from .candidates import propose
 from .dialogue import resolve, risks, LIFE, STYLE
 from .continuity import stale_status_reply, keep_scene, keep_turn, life_summary, note_user_intent
@@ -176,7 +177,9 @@ class ElectronicHeartTests(unittest.TestCase):
                 "memo_notes": [{"id": "m", "title": "归还书籍", "remind_enabled": True, "due_at": now.timestamp()}],
             },
         }
-        candidates = propose(profile, now, {})
+        slot = {"id": "clean", "title": "整理房间", "kind": "routine", "fixed": False,
+                "date": "", "start": "12:00", "end": "13:00"}
+        candidates = propose(profile, now, {}, occurrence=current_occurrence(slot, now))
         self.assertEqual([row["candidate_kind"] for row in candidates], ["reminder", "diary", "schedule"])
         self.assertNotIn("仅私密正文", str(candidates))
         self.assertIn("只是计划", candidates[-1]["status"])
@@ -319,14 +322,16 @@ class ElectronicHeartTests(unittest.TestCase):
             async def getcid(origin): return "cid"
             host = NS(config={"proactive": {"enabled": True, "start_hour": 0, "end_hour": 24},
                               "delivery": {"proactive_tts": False}},
+                      plan=[],
                       generate_json=generate, read_recent=recent, render_for_origin=render, selected_persona=selected,
                       lock=asyncio.Lock(), origin="test:FriendMessage:42", persona="冷月", generation=0,
                       blocking_reason=lambda: "", store=NS(save=lambda: None),
                       send_proactive=send, archive_proactive=archive,
                       context=NS(conversation_manager=NS(get_curr_conversation_id=getcid)))
             runtime = Runtime(host)
-            await runtime.proactive(profile, now, {"mood": "平常"})
-            await runtime.proactive(profile, now, {"mood": "平常"})
+            emotion = {"mood": "平常", "activity_preference": "routine"}
+            await runtime.proactive(profile, now, emotion)
+            await runtime.proactive(profile, now, emotion)
             self.assertEqual(actions, ["send", "archive"])
             self.assertEqual(profile["proactive_delivery"]["day"], day)
             self.assertEqual(profile["proactive_delivery"]["status"], "archived")
@@ -403,6 +408,32 @@ class ElectronicHeartTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(payload, settings, now + timedelta(hours=3))
 
+    def test_weather_extremes_and_air_quality(self):
+        now = datetime(2026, 12, 7, 10, tzinfo=BEIJING)
+        base = {"city": "无锡", "report_time": now.isoformat(), "weather": "晴", "temperature": 20}
+
+        def keys(**changes):
+            snapshot = decode({**base, **changes}, {"city": "无锡"}, now)
+            return [key.split(":")[-1] for key, _ in alerts(snapshot, now, {})]
+
+        for value in (38, -5):
+            self.assertEqual(keys(temperature=value), [])
+        self.assertEqual(keys(temperature=38.1), ["heat"])
+        self.assertEqual(keys(temperature=-5.1), ["freeze"])
+        self.assertEqual(keys(aqi=100), [])
+        self.assertEqual(keys(aqi=101), ["air"])
+        self.assertEqual(keys(aqi_level=3), ["air"])
+        self.assertEqual(keys(weather="雾霾", aqi=151), ["haze"])
+        self.assertEqual(keys(weather="雾"), [])
+        self.assertEqual(keys(weather="雨夹雪", precipitation=1), ["snow"])
+        self.assertEqual(keys(weather="冰雹", precipitation=1), ["hail"])
+        for weather, expected in (("小雪", "snow"), ("冰雹", "hail"), ("霾", "haze")):
+            hourly = [{"time": now.replace(hour=12).isoformat(), "weather": weather, "pop": 90, "precip": 0 if weather == "霾" else 1}]
+            self.assertEqual(keys(hourly_forecast=hourly), [expected])
+        for value, expected in ((39, "heat"), (-6, "freeze")):
+            hourly = [{"time": now.replace(hour=18).isoformat(), "temperature": value}]
+            self.assertEqual(keys(hourly_forecast=hourly), [expected])
+
     def test_reminder_wording_defaults_and_independent_switches(self):
         with tempfile.TemporaryDirectory() as directory:
             profiles = Profiles(Path(directory) / "profiles.json")
@@ -413,10 +444,11 @@ class ElectronicHeartTests(unittest.TestCase):
             profiles.save("旧人格", settings)
             self.assertEqual(Profiles(profiles.path).get("旧人格")["weather"], settings["weather"])
         title = "你那边下午14:05开会，明天07:30取件"
-        self.assertEqual(reminder_message(title, {}), "便签提醒：下午两点零五分开会，明天早上七点半取件")
+        self.assertEqual(reminder_message(title, {}), "提醒你一下，下午两点零五分开会，明天早上七点半取件。")
         self.assertEqual(reminder_message(title, {"cohabiting_reminders": False}),
-                         "便签提醒：你那边下午两点零五分开会，明天早上七点半取件")
-        self.assertEqual(reminder_message(title, {"spoken_time": False}), "便签提醒：下午14:05开会，明天07:30取件")
+                         "提醒你一下，你那边下午两点零五分开会，明天早上七点半取件。")
+        self.assertEqual(reminder_message(title, {"spoken_time": False}), "提醒你一下，下午14:05开会，明天07:30取件。")
+        self.assertEqual(reminder_message("起床啦", {}, wakeup=True), "到点啦，起床咯。")
 
     def test_weather_reminder_clock_handles_imminent_relative_and_tomorrow(self):
         now = datetime(2026, 12, 7, 10, 0, tzinfo=BEIJING)
@@ -451,7 +483,7 @@ class ElectronicHeartTests(unittest.TestCase):
             settings = {"city": "无锡", "region": "江苏", "adcode": "320200", "enabled": True}
             self.assertEqual((await source.get("人格甲", settings))["temperature"], 16)
             self.assertEqual((await source.get("人格甲", settings))["condition"], "晴")
-            self.assertEqual(requests, [(WEATHER_URL, {"adcode": "320200", "hourly": "true", "lang": "zh"})])
+            self.assertEqual(requests, [(WEATHER_URL, {"adcode": "320200", "hourly": "true", "extended": "true", "lang": "zh"})])
             self.assertIsNone(await source.get("人格乙", {"enabled": False}))
             self.assertIsNone(await source.get("人格乙", {**settings, "region": "浙江"}))
             self.assertEqual(len(requests), 2)

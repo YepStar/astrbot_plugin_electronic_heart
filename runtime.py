@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta
 
 from .activity import active_activity, close_day
-from .agenda import snapshot_day
+from .agenda import advance_simulation, current_occurrence, snapshot_day
 from .candidates import propose, recent_duplicate
 from .companionship import Companionship, advance_meals
 from .history import delivered_reply_key
@@ -19,8 +19,10 @@ from .life import choose_activity, validate_plan
 from .life_records import conversation_receipts, diary_derivatives, diary_fingerprint
 from .meals import note_offer
 from .memo import reminder_delivered, reminder_message
-from .operation_stats import audit, unanswered
-from .proactive_motive import REASONS, judge, record as motive_record, waiting as motive_waiting
+from .operation_stats import audit
+from .proactive_gate import contact_lanes, contact_wait, ordinary_quiet
+from .proactive_motive import REASONS, judge
+from .style_review import style_hint
 from .weather import alerts
 
 
@@ -77,6 +79,19 @@ def free_windows(configured, day):
     return free
 
 
+def started_slots(profile, now):
+    today = now.date().isoformat()
+    plan = (profile or {}).get("generated_plan", {})
+    return [slot for slot in plan.get("slots", [])
+            if slot.get("date") == today and slot["start"] <= now.strftime("%H:%M")]
+
+
+def future_windows(configured, now):
+    cutoff = now.hour * 60 + now.minute + 1
+    return [(max(left, cutoff), right) for left, right in free_windows(configured, now.date())
+            if right > max(left, cutoff)]
+
+
 def flexible_plan(raw, day, windows):
     if not isinstance(raw, list):
         return []
@@ -117,145 +132,174 @@ def fallback_plan(day, windows, preference):
     return flexible_plan(rows, day, windows)
 
 
-def selection(profile, now, settings, weather_source=None, *, reminder_only=False, rejected=None):
-    if not settings.get("enabled"):
-        return None, "主动私聊已关闭"
-    start = settings.get("start_hour", 9)
-    end = settings.get("end_hour", 22)
-    if not start <= now.hour < end:
-        return None, "当前不在允许触达的时段"
-    inbound = float((profile.get("emotion") or {}).get("last_inbound") or 0)
+def selection(profile, now, settings, weather_source=None, *, reminder_only=False, occurrence=None):
+    lane = "reminder" if reminder_only else "weather" if weather_source is not None else "ordinary"
+    if wait := contact_wait(profile, now, settings, lane):
+        return None, wait.reason
     delivery = profile.get("proactive_delivery") or {}
-    started = delivery.get("started_at", 0)
-    if delivery.get("status") == "delivered":
-        return None, "上一条已送达，等待归档"
     receipts = profile.get("proactive_receipts") or ([delivery] if delivery else [])
-    day = now.date().isoformat()
-    if sum(row.get("day") == day for row in receipts) >= settings.get("daily_limit", 1):
-        return None, "已达到每日触达上限"
-    special = reminder_only or weather_source is not None
-    count, multiplier, paused = unanswered(profile, settings)
-    if not special and paused:
-        return None, f"连续 {count} 次未回应，等待新消息"
-    if started and now.timestamp() - started < 60 * settings.get("minimum_gap", 180) * (1 if special else multiplier):
-        return None, "未回应降速中" if not special and multiplier > 1 else "最短触达间隔未到"
-    if not reminder_only:
-        if not inbound or now.timestamp() - inbound < 60 * max(30, settings.get("idle_minutes", 90)):
-            return None, "私聊空闲期未到"
-        if started >= inbound and (weather_source or delivery.get("status") in {"reserved", "unconfirmed"}):
-            return None, "等待用户回应或确认上一条送达"
-    if not special and settings.get("persona_motive") and motive_waiting(profile, now):
-        return None, "等待合适的时机"
-    choices = [weather_source] if weather_source else propose(profile, now, settings)
+    special = lane != "ordinary"
+    choices = [weather_source] if weather_source else propose(profile, now, settings, occurrence=occurrence)
     for source in choices:
         if (source.get("candidate_kind") == "reminder") != reminder_only:
             continue
-        if any(row.get("source_key") == [source["source"], source["id"]] for row in receipts):
-            reason = "此候选已有发送记录"
-        elif not special and recent_duplicate(source["title"], receipts, now):
-            reason = "近两天内已经触达过相似话题"
-        else:
+        prior_key = [source["source"], source.get("previous_id")]
+        already_sent = any(row.get("source_key") == [source["source"], source["id"]]
+                           or source.get("previous_id") and row.get("source_key") == prior_key
+                           and row.get("day") == source.get("previous_day", row.get("day")) for row in receipts)
+        if not already_sent and (special or not recent_duplicate(source["title"], receipts, now)):
             return source, ""
-        if rejected is not None:
-            rejected.append((source, reason))
     return None, "暂无可用候选"
 
 
-def eligible_source(profile, now, settings, weather_source=None, *, reminder_only=False):
-    return selection(profile, now, settings, weather_source, reminder_only=reminder_only)[0]
+def eligible_source(profile, now, settings, weather_source=None, *, reminder_only=False, occurrence=None):
+    return selection(profile, now, settings, weather_source, reminder_only=reminder_only, occurrence=occurrence)[0]
 
 
 class Runtime:
     def __init__(self, host):
         self.host = host
         self.task = None
+        self.jobs = {}
         self.plan_lock = asyncio.Lock()
-        self.retry_after = 0.0
+        self.retry_after = {}
         self.last_diary_attempt = float("-inf")
         self.derivative_attempts = {}
         self.companionship = Companionship(host)
 
     def start(self):
+        self.retry_after.clear()
+        self.last_diary_attempt = float("-inf")
         self.task = asyncio.create_task(self.run())
 
     async def stop(self):
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-            self.task = None
+        tasks = [task for task in (self.task, *self.jobs.values()) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.task = None
+        self.jobs.clear()
 
     async def run(self):
         while True:
-            try:
-                await self.tick(datetime.now(BEIJING))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.host.log_runtime_failure(type(exc).__name__)
+            await self.attempt("agenda", self.tick, datetime.now(BEIJING))
             await asyncio.sleep(60)
+
+    async def attempt(self, name, step, *args, **kwargs):
+        try:
+            return await step(*args, **kwargs)
+        except Exception as exc:
+            self.host.log_runtime_failure(f"{name}: {type(exc).__name__}")
 
     def slots(self, profile):
         return [*self.host.plan, *profile.get("generated_plan", {}).get("slots", [])]
 
+    def occurrence(self, profile, now, emotion):
+        return current_occurrence(choose_activity(self.slots(profile), now, emotion["activity_preference"]), now)
+
     async def tick(self, now):
         host = self.host
-        if host.blocking_reason() or not await host.selected_persona(host.origin, "aiocqhttp"):
+        generation, persona, origin = host.generation, host.persona, host.origin
+        if host.blocking_reason() or not await host.selected_persona(origin, "aiocqhttp"):
             return
-        profile = host.store.profile(host.persona, host.origin, create=True)
-        emotion = host._snapshot(profile.get("emotion"))
-        await self.retry_archive(profile)
-        continuity = host.config.get("continuity", {})
-        chosen = choose_activity(self.slots(profile), now, emotion["activity_preference"])
-        detail = profile.get("refinements", {}).get(f"{now.date()}:{chosen['id']}") if chosen else None
         async with host.lock:
-            actual = active_activity(profile, now)
-            changed = keep_scene(profile, chosen, actual, detail, now)
-            changed = snapshot_day(profile, self.slots(profile), now.date()) or changed
-            if continuity.get("conversation_receipts"):
-                changed = conversation_receipts(profile, now) or changed
-            if continuity.get("meals") and actual is None:
-                changed = advance_meals(profile, now, chosen) or changed
-            if changed:
+            if generation != host.generation or host.blocking_reason():
+                return
+            profile = host.store.profile(persona, origin, create=True)
+            emotion = host._snapshot(profile.get("emotion"))
+            self.settle_agenda(profile, now, emotion)
+        for name, step in (("contact", self.contact), ("schedule", self.schedule), ("records", self.records)):
+            running = self.jobs.get(name)
+            if running is None or running.done():
+                self.jobs[name] = asyncio.create_task(self.attempt(name, step, profile, now, emotion))
+
+    def settle_agenda(self, profile, now, emotion):
+        host = self.host
+        continuity = host.config.get("continuity", {})
+        slots = self.slots(profile)
+        occurrence = self.occurrence(profile, now, emotion)
+        chosen = occurrence["slot"] if occurrence else None
+        detail = profile.get("refinements", {}).get(f"{occurrence['day']}:{chosen['id']}") if chosen else None
+        actual = active_activity(profile, now)
+        changed = keep_scene(profile, chosen, actual, detail, now)
+        changed = snapshot_day(profile, slots, now.date()) or changed
+        prior_simulation = profile.get("agenda_simulation")
+        changed = advance_simulation(profile, chosen, now) or changed
+        if continuity.get("conversation_receipts"):
+            changed = conversation_receipts(profile, now) or changed
+        if continuity.get("meals") and actual is None:
+            changed = advance_meals(profile, now, chosen) or changed
+        prior = profile.get("previous_day_mood")
+        if prior and prior["date"] < now.date().isoformat():
+            changed = close_day(profile, datetime.fromisoformat(prior["date"]).date(), prior["emotion"]) or changed
+        if changed:
+            try:
                 host.store.save()
-            prior = profile.get("previous_day_mood")
-            if prior and prior["date"] < now.date().isoformat():
-                if close_day(profile, datetime.fromisoformat(prior["date"]).date(), prior["emotion"]):
-                    host.store.save()
+            except OSError:
+                if prior_simulation is None:
+                    profile.pop("agenda_simulation", None)
+                else:
+                    profile["agenda_simulation"] = prior_simulation
+                raise
+
+    async def schedule(self, profile, now, emotion):
+        settings = self.host.config.get("life", {})
+        today = now.date().isoformat()
+        if not settings.get("generate_schedule"):
+            return
+        if profile.get("generated_plan", {}).get("date") != today:
+            if time.monotonic() >= self.retry_after.get("generate", 0):
+                self.retry_after["generate"] = time.monotonic() + 900
+                await self.generate_plan(profile, now, emotion)
+        elif settings.get("refine_schedule") and time.monotonic() >= self.retry_after.get("refine", 0):
+            self.retry_after["refine"] = time.monotonic() + 300
+            await self.refine_activity(profile, now, emotion)
+
+    async def records(self, profile, now, emotion):
+        host = self.host
+        await self.attempt("creative_shares", host.refresh_creative_shares, profile, now)
         settings = host.config.get("life", {})
         if settings.get("write_private_records") and time.monotonic() - self.last_diary_attempt >= 900:
             record = next((row for row in reversed(list(profile.get("day_records", {}).values()))
                            if row.get("generated_by") == "template"), None)
             if record:
                 self.last_diary_attempt = time.monotonic()
-                await self.write_records(record)
+                await self.attempt("diary", self.write_records, record)
+        continuity = host.config.get("continuity", {})
         if continuity.get("diary_derivatives"):
-            await self.extract_diary_derivatives(profile, now)
-        today = now.date().isoformat()
-        if settings.get("generate_schedule") and time.monotonic() >= self.retry_after:
-            if profile.get("generated_plan", {}).get("date") != today:
-                self.retry_after = time.monotonic() + 900
-                await self.generate_plan(profile, now, emotion)
-            elif settings.get("refine_schedule"):
-                self.retry_after = time.monotonic() + 300
-                await self.refine_activity(profile, now, emotion)
+            await self.attempt("diary_derivatives", self.extract_diary_derivatives, profile, now)
         if any(continuity.get(name) for name in ("dreams", "yesterday", "story", "diagnostic_review", "expression_learning")):
             await self.companionship.run(profile, now, emotion, self.slots(profile))
-        await host.refresh_creative_shares(profile, now)
-        if await self.proactive(profile, datetime.now(BEIJING), emotion, reminder_only=True):
+
+    async def contact(self, profile, now, emotion):
+        host = self.host
+        await self.retry_archive(profile)
+        settings = self.proactive_settings()
+        async with host.lock:
+            lanes = contact_lanes(profile, now, settings, host.config.get("weather", {}), quiet=ordinary_quiet(emotion))
+            state = {lane: {"reason": wait.reason, "retry_at": wait.retry_at}
+                     for lane, wait in lanes.items() if wait is not None}
+            if state != profile.get("proactive_waits", {}):
+                profile["proactive_waits"] = state
+                host.store.save()
+        ready = lanes.keys() - state.keys()
+        if "reminder" in ready and await self.attempt("reminder", self.proactive, profile, now, emotion, reminder_only=True):
             return
-        weather_options = host.config.get("weather", {})
-        if weather_options.get("reminders"):
-            snapshot = await host.weather.get(host.persona, weather_options)
-            available = alerts(snapshot, datetime.now(BEIJING), weather_options)
-            if available:
-                key, message = available[0]
-                weather_source = {"id": key, "source": "weather", "weather_message": message}
-                if await self.proactive(profile, datetime.now(BEIJING), emotion, weather_source):
-                    return
-        if emotion["mode"] not in {"angry", "afraid", "shut"} and emotion["activity_preference"] != "quiet":
+        if "weather" in ready and await self.attempt("weather", self.check_weather, profile, emotion):
+            return
+        if "ordinary" in ready:
             await self.proactive(profile, datetime.now(BEIJING), emotion)
-        elif host.config.get("proactive", {}).get("enabled"):
-            await self.record_audit(profile, now, "blocked", "当前心境偏向安静，暂缓普通主动", host.generation)
+
+    async def check_weather(self, profile, emotion):
+        host = self.host
+        options = host.config.get("weather", {})
+        if options.get("reminders"):
+            snapshot = await host.weather.get(host.persona, options)
+            now = datetime.now(BEIJING)
+            for key, message in alerts(snapshot, now, options):
+                source = {"id": key, "source": "weather", "weather_message": message}
+                if await self.proactive(profile, now, emotion, source):
+                    return True
 
     async def write_records(self, record):
         host = self.host
@@ -330,13 +374,14 @@ class Runtime:
         generation, persona, origin = host.generation, host.persona, host.origin
         today = now.date().isoformat()
         async with self.plan_lock:
-            windows = free_windows(host.plan, now.date())
+            preserved = started_slots(profile, now)
+            windows = future_windows([*host.plan, *preserved], now)
             slots = []
             if windows:
-                world = await host.planning_context("角色当日作息 日程 生活 地点")
-                if generation != host.generation:
-                    return False
                 try:
+                    world = await host.planning_context("角色当日作息 日程 生活 地点")
+                    if generation != host.generation:
+                        return False
                     body = await host.generate_json(
                         "为当前人格生成北京时间弹性日程。只安排在给出的空闲时段内，活动不能彼此重叠。"
                         "参考当前心情和活动偏好，按可用时间安排最多 6 项，不宣称计划已发生。"
@@ -349,34 +394,54 @@ class Runtime:
                          "free_windows": [[clock(left), clock(right)] for left, right in windows], "world": world}, task="schedule",
                     )
                     slots = flexible_plan(body.get("slots"), today, windows)
-                except (ValueError, TypeError, KeyError):
-                    pass
-                if not slots:
-                    slots = fallback_plan(today, windows, emotion["activity_preference"])
+                except Exception as exc:
+                    host.log_runtime_failure(f"schedule_model: {type(exc).__name__}")
             async with host.lock:
-                if (generation != host.generation or datetime.now(BEIJING).date() != now.date()
+                current = datetime.now(BEIJING)
+                if (generation != host.generation or current.date() != now.date()
                         or (not manual and host.blocking_reason())):
                     return False
                 if profile is None:
                     profile = host.store.profile(persona, origin, create=True)
-                configured = {f"{today}:{slot['id']}" for slot in host.plan}
-                profile["generated_plan"] = {"date": today, "slots": slots, "updated_at": time.time()}
+                preserved = started_slots(profile, current)
+                windows = future_windows([*host.plan, *preserved], current)
+                def still_available(slot):
+                    start, end = minutes(slot["start"]), minutes(slot["end"])
+                    return slot.get("date") == today and any(left <= start < end <= right for left, right in windows)
+
+                slots = [slot for slot in slots if still_available(slot)]
+                retained = [*host.plan, *preserved]
+                existing = [slot for slot in profile.get("generated_plan", {}).get("slots", []) if still_available(slot)]
+                if slots or not existing:
+                    slots = slots or fallback_plan(today, windows, emotion["activity_preference"])
+                    used_ids = {slot["id"] for slot in retained}
+                    available_ids = (key for i in range(1, len(used_ids) + len(slots) + 1)
+                                     if (key := f"generated-{i}") not in used_ids)
+                    new_slots = [{**slot, "id": next(available_ids)} for slot in slots]
+                else:
+                    new_slots = existing
+                    retained.extend(existing)
+                profile["generated_plan"] = {"date": today, "slots": [*preserved, *new_slots],
+                                             "updated_at": current.timestamp()}
                 snapshot_day(profile, self.slots(profile), now.date())
+                keep_keys = {f"{today}:{slot['id']}" for slot in retained}
                 profile["refinements"] = {key: value for key, value in profile.get("refinements", {}).items()
-                                          if key in configured}
+                                          if key in keep_keys}
                 host.store.save()
                 return True
 
     async def refine_activity(self, profile, now, emotion):
         if active_activity(profile, now):
             return
-        slot = choose_activity(self.slots(profile), now, emotion["activity_preference"])
-        if not slot:
+        occurrence = self.occurrence(profile, now, emotion)
+        if occurrence is None:
             return
-        key = f"{now.date()}:{slot['id']}"
+        slot = occurrence["slot"]
+        key = f"{occurrence['day']}:{slot['id']}"
         if key in profile.get("refinements", {}):
             return
         host = self.host
+        generation = host.generation
         details = await host.generate_json(
             "细化当前人格的当前计划。仅给虚拟活动建议，用 JSON 对象返回 detail 和 location。"
             "尊重已给出的计划和世界观，不能声称已到达或已经完成。",
@@ -387,6 +452,9 @@ class Runtime:
         if not isinstance(detail, str) or not detail.strip() or not isinstance(location, str):
             return
         async with host.lock:
+            current = self.occurrence(profile, datetime.now(BEIJING), emotion)
+            if generation != host.generation or current is None or current["ref"] != occurrence["ref"]:
+                return
             profile.setdefault("refinements", {})[key] = {
                 "detail": detail.strip()[:180], "location": location.strip()[:100],
             }
@@ -428,7 +496,7 @@ class Runtime:
         host = self.host
         async with host.lock:
             if (host.generation != generation or host.blocking_reason()
-                    or profile.get("emotion", {}).get("last_inbound") != inbound):
+                    or ((profile.get("emotion") or {}).get("last_inbound") or 0) != inbound):
                 return False
             if profile.get("proactive_motive") != decision:
                 profile["proactive_motive"] = decision
@@ -441,38 +509,51 @@ class Runtime:
         settings = self.proactive_settings()
         if weather_source:
             settings["enabled"] = True
-        rejected = []
-        source, blocked = selection(profile, now, settings, weather_source, reminder_only=reminder_only, rejected=rejected)
-        for skipped, reason in rejected[:12]:
-            await self.record_audit(profile, now, "blocked", reason, generation, skipped)
+        lane = "reminder" if reminder_only else "weather" if weather_source is not None else "ordinary"
+        occurrence = self.occurrence(profile, now, emotion) if lane == "ordinary" else None
+        source, _ = selection(profile, now, settings, weather_source, reminder_only=reminder_only, occurrence=occurrence)
         if not source:
-            if not reminder_only and (settings.get("enabled") or weather_source):
-                await self.record_audit(profile, now, "blocked", blocked, generation, weather_source)
             return
+        inbound = (profile.get("emotion") or {}).get("last_inbound") or 0
 
         async def log(status, reason):
             await self.record_audit(profile, now, status, reason, generation, source)
+
+        async def retry(reason, minutes=30):
+            async with host.lock:
+                if generation != host.generation:
+                    return
+                finished = max(now, datetime.now(BEIJING))
+                if ((profile.get("emotion") or {}).get("last_inbound") or 0) == inbound:
+                    profile.setdefault("proactive_retry", {})[lane] = {
+                        "reason": reason, "inbound": inbound, "retry_at": finished.timestamp() + minutes * 60,
+                    }
+                audit(profile, finished, "blocked", reason, source)
+                host.store.save()
 
         async def draft_json(system, payload, *, task):
             try:
                 return await host.generate_json(system, payload, task=task)
             except Exception:
-                await log("blocked", "主动消息模型调用失败")
-                return {}
+                return None
 
         await log("candidate", "进入发送判断")
-        inbound = profile.get("emotion", {}).get("last_inbound")
-        cid, recent = await host.read_recent()
+        try:
+            cid, recent = await host.read_recent()
+        except Exception:
+            await retry("读取当前私聊失败", 15)
+            return
         if not cid:
-            await log("blocked", "找不到当前私聊")
+            await retry("找不到当前私聊", 15)
             return
         if weather_source:
             text = weather_source["weather_message"]
             if any(row.get("role") == "assistant" and row.get("content") == text for row in recent):
-                await log("blocked", "重复天气消息")
+                await retry("重复天气消息")
                 return False
         elif reminder_only:
-            text = reminder_message(source["title"], host.config.get("weather", {}))
+            text = reminder_message(source["title"], host.config.get("weather", {}),
+                                    wakeup=source.get("scheduled_qq", False))
         else:
             use_motive = settings.get("persona_motive")
             if use_motive:
@@ -496,18 +577,18 @@ class Runtime:
             body = await draft_json(
                 "以当前人格写一条私聊主动消息。只根据所给来源，并保留它是计划、回执、未完话题或明确提醒的区别。"
                 "读最近对话，已聊过、接不上或缺乏可分享内容就返回空 text。动作可独立一行用「」括住。"
-                "JSON 对象只含 text。" + meal_prompt + (
+                "JSON 对象只含 text。" + style_hint(profile) + meal_prompt + (
                     "用 90 字以内写一段邀请对方看看创作草稿的引入。不要重复摘录，正文会由程序原样添加。"
                     if excerpt else ""),
                 {"evidence": evidence, "recent": recent, "emotion": emotion["mood"],
                  "time": now.isoformat(), "relationship": host.config.get("relationship", {})}, task="proactive_draft",
             )
+            if body is None:
+                await retry("主动消息模型调用失败")
+                return
             text = body.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > (100 if meal or excerpt else 350):
-                await log("blocked", "模型未生成可用正文")
-                if use_motive:
-                    await self.save_motive(profile, motive_record(source, now, inbound, reason="draft_rejected", minutes=30),
-                                           generation, inbound)
+                await retry("模型未生成可用正文")
                 return
             if excerpt:
                 text = text.strip() + f"\n\n《{source['title']}》片段\n{excerpt}"
@@ -517,11 +598,8 @@ class Runtime:
                 "若来源是饭点关心，只允许友善的一句询问，不得催促、揣测用户用餐或重复已回答的问题。",
                 {"text": text, "evidence": evidence, "recent": recent, "time": now.isoformat()}, task="proactive_review",
             )
-            if review.get("allow") is not True:
-                await log("blocked", "未通过发送前复核")
-                if use_motive:
-                    await self.save_motive(profile, motive_record(source, now, inbound, reason="draft_rejected", minutes=30),
-                                           generation, inbound)
+            if review is None or review.get("allow") is not True:
+                await retry("主动消息复核调用失败" if review is None else "未通过发送前复核")
                 return
         voice = None if not reminder_only and host.config.get("delivery", {}).get("proactive_tts", True) else False
         if source.get("candidate_kind") == "creative":
@@ -529,25 +607,29 @@ class Runtime:
         else:
             parts = await host.render_for_origin(text, host.origin, voice=voice)
         if not parts or not await host.selected_persona(host.origin, "aiocqhttp"):
-            await log("blocked", "无法渲染或当前人格已变化")
+            await retry("无法渲染或当前人格已变化", 15)
             return
-        day = now.date().isoformat()
-        delivery_id = hashlib.sha256(f"{host.persona}/{cid}/{day}/{source['source']}/{source['id']}".encode()).hexdigest()
         async with host.lock:
             if generation != host.generation:
-                return
-            if (host.blocking_reason() or profile.get("emotion", {}).get("last_inbound") != inbound
-                    or eligible_source(profile, datetime.now(BEIJING), settings, weather_source, reminder_only=reminder_only) != source):
-                if audit(profile, now, "blocked", "发送前重新校验未通过", source):
-                    host.store.save()
                 return
             current_cid = await host.context.conversation_manager.get_curr_conversation_id(host.origin)
             if current_cid != cid:
                 if audit(profile, now, "blocked", "发送前会话已变化", source):
                     host.store.save()
                 return
+            checked_at = datetime.now(BEIJING)
+            occurrence = self.occurrence(profile, checked_at, emotion) if occurrence else None
+            if (generation != host.generation or host.blocking_reason()
+                    or ((profile.get("emotion") or {}).get("last_inbound") or 0) != inbound
+                    or eligible_source(profile, checked_at, settings, weather_source,
+                                       reminder_only=reminder_only, occurrence=occurrence) != source):
+                if audit(profile, now, "blocked", "发送前重新校验未通过", source):
+                    host.store.save()
+                return
+            day = checked_at.date().isoformat()
+            delivery_id = hashlib.sha256(f"{host.persona}/{cid}/{day}/{source['source']}/{source['id']}".encode()).hexdigest()
             receipt = {
-                "id": delivery_id, "cid": cid, "day": day, "started_at": now.timestamp(),
+                "id": delivery_id, "cid": cid, "day": day, "started_at": checked_at.timestamp(),
                 "source_key": [source["source"], source["id"]], "status": "reserved", "title": source.get("title", ""),
             }
             profile["proactive_delivery"] = receipt
@@ -555,7 +637,7 @@ class Runtime:
                 *profile.get("proactive_receipts", [])[-399:],
                 {key: receipt[key] for key in ("day", "source_key", "title", "started_at", "status")},
             ]
-            audit(profile, now, "reserved", "已预留发送", source)
+            audit(profile, checked_at, "reserved", "已预留发送", source)
             host.store.save()
         # A reservation survives a crash or ambiguous platform result. It prevents
         # an automatic duplicate even if the process never saw confirmation.
@@ -570,8 +652,8 @@ class Runtime:
                   "平台确认送达" if delivered else "送达待确认", source)
             if delivered:
                 receipt["archive_text"] = text.strip()
-                reminder_delivered(profile, source, now)
-                note_offer(profile, source, now)
+                reminder_delivered(profile, source, checked_at)
+                note_offer(profile, source, checked_at)
             host.store.save()
         if delivered:
             await self.retry_archive(profile)

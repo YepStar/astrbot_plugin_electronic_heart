@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from unittest import IsolatedAsyncioTestCase
 
-from .agenda import coordination, occurrences, reconcile, snapshot_day
+from .agenda import advance_simulation, coordination, occurrences, reconcile, snapshot_day
 from .delivery import render
 from .emotion import BEIJING
 
@@ -39,6 +39,40 @@ class AgendaTests(IsolatedAsyncioTestCase):
         agenda, unmatched = reconcile([self.slot, duplicate], [self.proof()], self.now)
         self.assertEqual(agenda[-1]["status"], "unconfirmed")
         self.assertEqual(len(unmatched), 1)
+
+    def test_generated_scene_settles_once_without_creating_actual_evidence(self):
+        day = self.now.date().isoformat()
+        slot = {**self.slot, "id": "generated-1", "date": day}
+        profile = {"generated_plan": {"slots": [slot]}}
+        start = self.now.replace(hour=18, minute=5)
+        end = self.now.replace(hour=18, minute=30)
+        self.assertTrue(advance_simulation(profile, slot, start))
+        receipts = profile["agenda_simulation"]
+        rows, _ = reconcile([slot], [], start, simulation=receipts)
+        self.assertEqual(rows[0]["status"], "simulating")
+        self.assertTrue(advance_simulation(profile, None, end + timedelta(minutes=3)))
+        self.assertFalse(advance_simulation(profile, None, self.now))
+        rows, _ = reconcile([slot], [], self.now, simulation=profile["agenda_simulation"])
+        self.assertEqual(rows[0]["status"], "simulated")
+        self.assertEqual(rows[0]["simulation"], {"day": day, "started_at": start.timestamp(), "ended_at": end.timestamp()})
+        self.assertEqual(rows[0]["evidence"], [])
+        self.assertNotIn("activities", profile)
+        rows, _ = reconcile([slot], [self.proof(ref=rows[0]["ref"])], self.now,
+                            simulation=profile["agenda_simulation"])
+        self.assertEqual(rows[0]["status"], "completed")
+
+    def test_missed_manual_and_replaced_scenes_do_not_get_simulated_completion(self):
+        slot = {**self.slot, "id": "generated-1", "date": self.now.date().isoformat()}
+        replacement = {**slot, "title": "另一项安排"}
+        profile = {"generated_plan": {"slots": [slot]}}
+        self.assertFalse(advance_simulation(profile, slot, self.now))
+        start = self.now.replace(hour=18, minute=5)
+        self.assertFalse(advance_simulation(profile, self.slot, start))
+        self.assertTrue(advance_simulation(profile, slot, start))
+        profile["generated_plan"]["slots"] = [replacement]
+        self.assertTrue(advance_simulation(profile, None, self.now))
+        rows, _ = reconcile([slot, replacement], [], self.now, simulation=profile["agenda_simulation"])
+        self.assertEqual([row["status"] for row in rows], ["unconfirmed", "unconfirmed"])
 
     def test_overnight_rest_is_exported_without_titles_and_can_archive(self):
         day = self.now.date()

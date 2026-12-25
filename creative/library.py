@@ -10,7 +10,8 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
-from .engine import CreativeEngine, clean, number
+from .engine import CreativeMixin
+from .helpers import _safe_float, _single_line
 from ..activity import active_activity
 from ..emotion import BEIJING
 from ..life import choose_activity
@@ -28,10 +29,12 @@ def projects_in(data):
     return [row for row in data.get("creative_projects", []) if isinstance(row, dict) and row.get("id")]
 
 
-class Writer(CreativeEngine):
+class Writer(CreativeMixin):
     def __init__(self, library, data, options, persona, origin, generation):
         self.library = library
         self.data = deepcopy(data)
+        self._data_lock = asyncio.Lock()
+        self._creative_cover_generation_locks = {}
         self.host = library.host
         self.origin = origin
         self.generation = generation
@@ -39,6 +42,7 @@ class Writer(CreativeEngine):
         self.data_dir = str(scope_directory(library.root, persona, origin))
         self.enable_creative_writing = options["enabled"]
         self.enable_creative_cover_generation = options["auto_cover"]
+        self.enable_photo_text_action = callable(self.image_generator())
         self.creative_inspiration_probability = options["inspiration_percent"] / 100
         self.creative_direction_prompt = options["direction"]
         self.creative_max_active_projects = options["active_limit"]
@@ -46,6 +50,7 @@ class Writer(CreativeEngine):
         self.creative_provider_id = options["provider"]
         self.creative_outline_provider_id = options["outline_provider"] or self.creative_provider_id
         self.creative_review_provider_id = options["review_provider"] or self.creative_provider_id
+        self.mai_style_provider_id = ""
         self.default_style = options["style"]
         self.schedule_persona_prompt = ""
 
@@ -57,9 +62,7 @@ class Writer(CreativeEngine):
                   else getattr(data, "system_prompt", ""))
         self.schedule_persona_prompt = str(prompt or "")
 
-    def _save_data_sync(self):
-        if self.generation != self.host.generation or self.origin != self.host.origin:
-            raise ValueError("创作人格已切换，请重新打开书架")
+    def _save_data_sync(self, **_):
         target = self.library.store.profile(self.bot_name, self.origin, create=True)
         previous = dict(target)
         target.clear()
@@ -78,6 +81,10 @@ class Writer(CreativeEngine):
         except ValueError:
             return None
 
+    @staticmethod
+    def _task_provider(*values):
+        return next((str(value).strip() for value in values if value and str(value).strip()), "")
+
     async def _llm_call(self, prompt, max_tokens=600, provider_id=None, *, task="creative", **_):
         try:
             provider = provider_id or await self.host.context.get_current_chat_provider_id(self.origin)
@@ -92,13 +99,22 @@ class Writer(CreativeEngine):
             self.host.log_runtime_failure(f"{task}: {type(exc).__name__}")
             return None
 
+    def _get_default_persona_prompt(self):
+        return self.schedule_persona_prompt
+
+    def _bot_currently_idle_for_creative_writing(self):
+        return True
+
+    def _creative_has_pending_proactive_plan(self):
+        return False
+
     async def _maybe_start_creative_project(self, *, idle_checked=False):
         now = time.time()
-        if self.creative_inspiration_probability <= 0 or now - number(self.data.get("inspiration_attempt_at"), 0) < 3600:
+        if self.creative_inspiration_probability <= 0 or now - _safe_float(self.data.get("inspiration_attempt_at"), 0) < 3600:
             return False
         rows = self._creative_projects()
         if (sum(row.get("status") == "drafting" for row in rows) >= self.creative_max_active_projects
-                or now - max((number(row.get("created_at"), 0) for row in rows), default=0) < 10 * 3600):
+                or now - max((_safe_float(row.get("created_at"), 0) for row in rows), default=0) < 10 * 3600):
             return False
         self.data["inspiration_attempt_at"] = now
         self._save_data_sync()
@@ -108,7 +124,7 @@ class Writer(CreativeEngine):
         profile = self.host.store.profile(self.bot_name, self.origin) or {}
         dream = profile.get("companionship", {}).get("dreams", {}).get("dream")
         topic = self.creative_direction_prompt or dream or "从人格日常的一个具体场景出发，以一个物件或细节构思新故事"
-        return {"source": "configured", "label": "角色创作方向", "text": clean(topic, 220)}
+        return {"source": "configured", "label": "角色创作方向", "text": _single_line(topic, 220)}
 
     async def _store_creative_cover_image(self, project_id, image_path):
         source = Path(str(image_path or ""))
@@ -218,7 +234,7 @@ class CreativeLibrary:
             if not chunks or not isinstance(chunks[-1], dict) or chunks[-1].get("manually_edited"):
                 continue
             last = chunks[-1]
-            stamped = number(last.get("at"), number(project.get("last_advanced_at"), 0))
+            stamped = _safe_float(last.get("at"), _safe_float(project.get("last_advanced_at"), 0))
             text = str(last.get("text") or "").strip()
             title = str(project.get("title") or "").strip()
             if not title or len(text) < 72 or not 0 <= now - stamped <= 86400:
@@ -246,8 +262,8 @@ class CreativeLibrary:
                 if not row:
                     raise ValueError("创作模型没有返回有效立项")
                 rows.append(row)
+                writer.data["creative_projects"] = rows
                 writer._save_data_sync()
-                await writer._maybe_generate_creative_cover(row["id"])
                 value = row["id"]
             else:
                 row = next((row for row in rows if row["id"] == value), None)
@@ -290,7 +306,7 @@ class CreativeLibrary:
         now = datetime.now(BEIJING)
         profile = h.store.profile(h.persona, h.origin) or {}
         emotion = profile.get("emotion") or {}
-        inbound = number(emotion.get("last_inbound"), 0)
+        inbound = _safe_float(emotion.get("last_inbound"), 0)
         if not inbound or now.timestamp() - inbound < options["idle_minutes"] * 60 or h.blocking_reason():
             return
         snapshot = h._snapshot(emotion)

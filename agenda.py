@@ -24,6 +24,30 @@ def occurrences(slots, first_day, last_day):
             yield {"slot": slot, "day": day.isoformat(), "ref": ref, "start": start.timestamp(), "end": end.timestamp()}
 
 
+def current_occurrence(slot, now):
+    if not slot:
+        return None
+    instant = now.timestamp()
+    return next((item for item in occurrences([slot], now.date() - timedelta(days=1), now.date())
+                 if item["start"] <= instant < item["end"]), None)
+
+
+def recent_simulations(profile, now):
+    today = now.date()
+    previous = today - timedelta(days=1)
+    saved = profile.get("agenda_days", {})
+    current = saved.get(today.isoformat(), profile.get("generated_plan", {}).get("slots", []))
+    slots = [*saved.get(previous.isoformat(), []), *current]
+    receipts = profile.get("agenda_simulation", {})
+    instant = now.timestamp()
+    results = []
+    for item in occurrences(slots, previous, today):
+        end = receipts.get(item["ref"], {}).get("ended_at", 0)
+        if end and 0 <= instant - end <= 86400:
+            results.append({"ref": item["ref"], "title": item["slot"]["title"], "ended_at": end})
+    return sorted(results, key=lambda row: row["ended_at"], reverse=True)[:2]
+
+
 def titles(value):
     return re.sub(r"[\W_]+", "", value.casefold())
 
@@ -35,7 +59,35 @@ def timestamp(value):
         return 0.0
 
 
-def reconcile(slots, activities, now, *, days=1, target_day=None):
+def advance_simulation(profile, chosen, now):
+    """Record a generated slot only if the persona enters its virtual scene."""
+    today = now.date()
+    oldest = (today - timedelta(days=13)).isoformat()
+    instant = now.timestamp()
+    generated = profile.get("generated_plan", {}).get("slots", [])
+    items = {item["ref"]: item for item in occurrences(generated, today - timedelta(days=1), today)}
+    receipts = profile.get("agenda_simulation", {})
+    updated = {}
+    for ref, receipt in receipts.items():
+        if receipt["day"] < oldest:
+            continue
+        if receipt.get("ended_at"):
+            updated[ref] = receipt
+        elif item := items.get(ref):
+            updated[ref] = ({**receipt, "ended_at": item["end"]}
+                            if item["end"] <= instant else receipt)
+    if chosen in generated:
+        for ref, item in items.items():
+            if item["slot"] == chosen and item["start"] <= instant < item["end"]:
+                updated.setdefault(ref, {"day": item["day"], "started_at": instant})
+                break
+    if updated == receipts:
+        return False
+    profile["agenda_simulation"] = updated
+    return True
+
+
+def reconcile(slots, activities, now, *, days=1, target_day=None, simulation=None):
     today = target_day or now.date()
     agenda = list(occurrences(slots, today - timedelta(days=days), today))
     instant = now.timestamp()
@@ -72,6 +124,7 @@ def reconcile(slots, activities, now, *, days=1, target_day=None):
     rows = []
     for item in agenda:
         evidence = by_ref[item["ref"]]
+        virtual = (simulation or {}).get(item["ref"])
         active = any(not row.get("ended_at") and instant - timestamp(row.get("updated_at")) <= 14400 for row in evidence)
         intervals = sorted((max(item["start"], timestamp(row["started_at"])),
                             min(item["end"], timestamp(row["ended_at"])))
@@ -89,11 +142,13 @@ def reconcile(slots, activities, now, *, days=1, target_day=None):
             status = "in_progress"
         elif intervals:
             status = "partial"
+        elif virtual:
+            status = "simulated" if virtual.get("ended_at") else "simulating"
         elif instant >= item["end"]:
             status = "unconfirmed"
         else:
             status = "planned"
-        rows.append({**item, "status": status, "coverage": round(ratio * 100),
+        rows.append({**item, "status": status, "coverage": round(ratio * 100), "simulation": virtual,
                      "evidence": [{"source": row["source"], "title": row["title"],
                                    "outcome": row.get("outcome"), "observed_count": row.get("observed_count")}
                                   for row in evidence]})

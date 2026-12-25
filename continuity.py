@@ -5,6 +5,8 @@ import re
 from datetime import datetime
 from difflib import SequenceMatcher
 
+from .agenda import current_occurrence, recent_simulations
+from .agreements import agreements
 from .emotion import BEIJING
 
 FACT_FIELDS = ("location", "detail")
@@ -137,7 +139,7 @@ def note_user_intent(profile, text, now):
     if len(topic) < 3:
         return
     rows = profile.setdefault("open_loops", [])
-    if not any(similar(topic, row["topic"]) for row in rows):
+    if not any(similar(topic, row["topic"]) for row in agreements(profile) if row["status"] == "open"):
         rows.append({"topic": topic, "created_at": now, "status": "open"})
         profile["open_loops"] = rows[-20:]
 
@@ -146,15 +148,22 @@ def keep_scene(profile, plan, actual, detail, now):
     """Track transitions without treating a scheduled item as evidence."""
     slot = actual or plan
     if not slot:
-        return False
+        timeline = profile.get("scene_timeline", {})
+        prior = timeline.pop("current", None)
+        if prior:
+            timeline["previous"] = prior
+        return prior is not None
     day = now.astimezone(BEIJING).date().isoformat()
     key = [day, "observed" if actual else "planned", str(slot["id"])]
     current = {"key": key, "title": slot["title"], "at": now.isoformat()}
+    if not actual and "start" in slot and (occurrence := current_occurrence(slot, now)):
+        key[0] = occurrence["day"]
+        current["ref"] = occurrence["ref"]
     if not actual and detail:
         current.update({name: str(detail.get(name) or "")[:180] for name in FACT_FIELDS})
     life = profile.setdefault("scene_timeline", {})
     prior = life.get("current")
-    if prior and prior["key"] == key:
+    if prior and prior["key"] == key and prior.get("ref") == current.get("ref"):
         if any(current.get(name) != prior.get(name) for name in FACT_FIELDS):
             prior.update({key: value for key, value in current.items() if key != "at"})
             return True
@@ -165,16 +174,23 @@ def keep_scene(profile, plan, actual, detail, now):
     return True
 
 
-def life_summary(profile):
+def life_summary(profile, now=None):
     timeline = profile.get("scene_timeline", {})
     results = []
+    virtual = recent_simulations(profile, now) if now else []
+    refs = {item["ref"] for item in virtual}
+    for item in virtual:
+        end = datetime.fromtimestamp(item["ended_at"], BEIJING)
+        results.append(f"角色虚拟日程已完成（{end:%m-%d %H:%M}）：{item['title']}。")
     for name, word in (("previous", "上一个时段"), ("current", "最近时段")):
         entry = timeline.get(name)
-        if not entry:
+        if not entry or entry.get("ref") in refs:
             continue
         label = "活动回执" if entry["key"][1] == "observed" else "日程候选"
         place = f"，候选地点 {entry['location']}" if entry.get("location") else ""
         results.append(f"{word}（{entry['key'][0]}，{label}）：{entry['title']}{place}。")
     if results:
         results.append("换时段时自然承接；日程候选不证明活动已发生或地点已经改变。")
+    if virtual:
+        results.append("虚拟日程可作为角色设定中的经历。涉及用户参与、外部平台或真实地点的事实须另有证据。")
     return "\n".join(results)

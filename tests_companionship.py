@@ -176,4 +176,6 @@ class CompanionshipTests(unittest.IsolatedAsyncioTestCase):
         runtime = Companionship(host)
         await runtime.run(profile, at, {}, [])
         self.assertEqual(profile["companionship"]["expression_learning"]["sample_count"], 8)
-        self.assertIn("简短", life_hint(profile, at.date().isoformat(), at, options))
+        draft = profile["expression_review"]["drafts"]["句长"]
+        self.assertEqual((draft["preference"], draft["status"]), ("简短", "pending"))
+        self.assertNotIn("简短", life_hint(profile, at.date().isoformat(), at, options))

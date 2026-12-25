@@ -104,10 +104,11 @@ class MealMotiveVoiceTests(unittest.IsolatedAsyncioTestCase):
         host = NS(generation=1, config={"proactive": {"enabled": True, "persona_motive": True, "start_hour": 0,
                                                     "end_hour": 24},
                                          "continuity": {"meals": True, "meal_care": True}},
+                  plan=[],
                   lock=asyncio.Lock(), blocking_reason=lambda: "", store=NS(save=lambda: None),
                   generate_json=generate, read_recent=read_recent)
         runtime = Runtime(host)
-        self.assertIsNone(await runtime.proactive(profile, now, {"mood": "安静"}))
+        self.assertIsNone(await runtime.proactive(profile, now, {"mood": "安静", "activity_preference": "quiet"}))
         self.assertEqual(len(calls), 1)
         self.assertEqual(profile["proactive_motive"]["reason"], "poor_timing")
         self.assertTrue(waiting(profile, now))

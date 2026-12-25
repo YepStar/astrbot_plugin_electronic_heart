@@ -1,0 +1,43 @@
+--- a/astrbot_plugin_image_companion/main.py
++++ b/astrbot_plugin_image_companion/main.py
+@@ -290,7 +290,12 @@
+         return list(dict.fromkeys(candidates))
+ 
+     def _host_available(self) -> bool:
+-        return self._plugin._private_companion_api() is not None
++        if self._plugin._private_companion_api() is not None:
++            return True
++        star = self._plugin.context.get_registered_star("astrbot_plugin_electronic_heart")
++        heart = getattr(star, "star_cls", None) if getattr(star, "activated", True) else None
++        status = getattr(heart, "blocking_reason", None)
++        return callable(status) and not status()
+ 
+     def generation_route_diagnostics(self) -> dict[str, Any]:
+         """Return redacted route validation and a non-mutating migration preview."""
+--- a/astrbot_plugin_image_companion/image_runtime.py
++++ b/astrbot_plugin_image_companion/image_runtime.py
+@@ -23333,7 +23333,8 @@
+             "photo_reference_catalog",
+             _IMAGE_SETTING_UNSET,
+         )
+-        catalog_from_service = service_catalog is not _IMAGE_SETTING_UNSET
++        persona_scope = getattr(owner, "electronic_heart_reference_scope", False)
++        catalog_from_service = service_catalog is not _IMAGE_SETTING_UNSET and not persona_scope
+         raw_catalog = (
+             service_catalog
+             if catalog_from_service
+@@ -23360,13 +23361,7 @@
+                 ),
+                 legacy_library=getattr(self, "photo_reference_library", []),
+                 user_cleared=(
+-                    bool(
+-                        getattr(
+-                            owner,
+-                            "photo_reference_catalog_user_cleared",
+-                            False,
+-                        )
+-                    )
++                    bool(persona_scope or getattr(owner, "photo_reference_catalog_user_cleared", False))
+                     if not catalog_from_service
+                     else False
+                 ),

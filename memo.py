@@ -16,22 +16,70 @@ REMINDER_CLOCK = re.compile(
     r"(?<![0-9A-Za-z:/])(?:(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)\s*)?"
     r"([01]?[0-9]|2[0-3])[:：]([0-5][0-9])(?![0-9A-Za-z:/])"
 )
+WAKEUP_REQUEST = re.compile(
+    r"(?:那\s*)?(?:请\s*)?(?:你\s*)?(?:帮我\s*)?"
+    r"(今天|今早|今晚|明天|明早|明晚|后天)\s*(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上)?\s*"
+    r"(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:点(?:钟)?\s*(半|\d{1,2}\s*分)?|[:：]\s*(\d{2}))\s*"
+    r"(?:记得\s*)?(?:(?:叫|喊|提醒)我起床|(?:叫|喊)醒我)[呀啊吧哦喔哈~～。！!？? ]*"
+)
+HOURS = "零 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十四 十五 十六 十七 十八 十九 二十 二十一 二十二 二十三".split()
 
 
-def reminder_message(title, settings):
+def wakeup_due(text, now):
+    match = WAKEUP_REQUEST.fullmatch(text.strip())
+    if not match:
+        return None
+    day, part, raw_hour, named_minute, colon_minute = match.groups()
+    raw_hour = raw_hour.replace("两", "二")
+    hour = int(raw_hour) if raw_hour.isdecimal() else HOURS.index(raw_hour) if raw_hour in HOURS else -1
+    minute = 30 if named_minute == "半" else int(colon_minute or (named_minute or "0").rstrip("分").strip())
+    part = part or ("晚上" if day.endswith("晚") else "")
+    if part in {"中午", "下午", "傍晚", "晚上"} and 1 <= hour <= 11:
+        hour += 12
+    if part in {"凌晨", "清晨", "早上", "上午"} and hour >= 12:
+        raise ValueError("请确认是上午还是下午的时间。")
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError("请告诉我有效的提醒时间。")
+    offset = 2 if day == "后天" else int(day.startswith("明"))
+    due = (now.astimezone(BEIJING) + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if due <= now:
+        raise ValueError("这个时间已经过了，请告诉我新的提醒时间。")
+    return due
+
+
+def reminder_message(title, settings, *, wakeup=False):
+    if wakeup:
+        return "到点啦，起床咯。"
     if settings.get("cohabiting_reminders", True):
         title = REMOTE_LOCATION.sub("", title).strip()
     if settings.get("spoken_time", True):
         title = REMINDER_CLOCK.sub(
             lambda token: spoken_clock(int(token[2]), int(token[3]), token[1]), title,
         )
-    return "便签提醒：" + (title or "有一条便签到期了")
+    title = title.strip()
+    if not title:
+        return "你之前记下的事，到时间啦。"
+    ending = "" if title.endswith(("。", "！", "？", "!", "?", "～", "~")) else "。"
+    return f"提醒你一下，{title}{ending}"
 
 
 def notes(profile):
     saved = profile.get("memo_notes", profile.get("legacy_archive", {}).get("memo_notes", []))
     return sorted(saved, key=lambda row: (row.get("status") == "completed", not row.get("pinned"),
                                          row.get("due_at") or float("inf"), -row.get("updated_at", 0)))
+
+
+def scheduled_qq_due(profile, now):
+    receipts = profile.get("proactive_receipts") or [profile.get("proactive_delivery") or {}]
+    sent = {row["source_key"][1] for row in receipts
+            if len(row.get("source_key") or []) == 2 and row["source_key"][0] == "reminder"}
+    return any(
+        row.get("qq_request_id") and row.get("remind_enabled") and row.get("status") == "active"
+        and 0 < row.get("due_at", 0) <= now.timestamp()
+        and row.get("last_reminder_offer_at") != row["due_at"]
+        and f"{row['id']}:{row['due_at']}" not in sent
+        for row in notes(profile)
+    )
 
 
 def next_due(row, now):
@@ -60,7 +108,7 @@ def next_due(row, now):
     return candidate.timestamp()
 
 
-def change(profile, payload, now):
+def change(profile, payload, now, *, qq_request_id=""):
     rows = [dict(row) for row in notes(profile)]
     action, note_id = payload.get("action"), payload.get("id")
     row = next((item for item in rows if item["id"] == note_id), None)
@@ -83,6 +131,8 @@ def change(profile, payload, now):
             if len(rows) >= 200:
                 raise ValueError("便签最多 200 张")
             row = {"id": uuid4().hex, "status": "active", "created_at": now}
+            if qq_request_id:
+                row["qq_request_id"] = qq_request_id
             rows.append(row)
         if due and due != row.get("due_at"):
             date = datetime.fromtimestamp(due, BEIJING)

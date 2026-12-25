@@ -1,0 +1,99 @@
+--- a/astrbot_plugin_netease_browser/main.py
++++ b/astrbot_plugin_netease_browser/main.py
+@@ -64,7 +64,7 @@
+         self.settings = validate({k: v for k, v in config.items() if k in DEFAULTS})
+         self.store = Store(StarTools.get_data_dir("astrbot_plugin_netease_browser"))
+         self.api = NcmApi(self.settings, self.store)
+-        self.companion = CompanionPort()
++        self.companion = CompanionPort(context)
+         self.service = MusicService(
+             self.settings,
+             self.store,
+--- a/astrbot_plugin_netease_browser/music/companion.py
++++ b/astrbot_plugin_netease_browser/music/companion.py
+@@ -4,6 +4,18 @@
+ 
+ 
+ class CompanionPort:
++    def __init__(self, context=None):
++        self.context = context
++
++    def heart(self, user_id):
++        getter = getattr(self.context, "get_registered_star", None)
++        star = getter("astrbot_plugin_electronic_heart") if callable(getter) else None
++        heart = getattr(star, "star_cls", None) if getattr(star, "activated", True) else None
++        if heart and callable(getattr(heart, "blocking_reason", None)) and not heart.blocking_reason():
++            if heart.origin.rsplit(":", 1)[-1] == str(user_id):
++                return heart
++        return None
++
+     def api(self):
+         # Discover an already loaded provider; never import/start another plugin.
+         for name, module in list(sys.modules.items()):
+@@ -13,8 +25,28 @@
+         return None
+ 
+     def scene(self, user_id):
++        heart = self.heart(user_id)
++        if heart:
++            return heart.get_scene_context(heart.persona)
+         api = self.api()
+         return api.get_scene_context(user_id) if api else None
++
++    async def report(self, stage, activity_id, user_id, song=None, **metadata):
++        heart = self.heart(user_id)
++        if heart:
++            title = f"听《{song['name']}》" if song else "听歌"
++            try:
++                await heart.notify_external_activity(
++                    heart.persona, source="netease", activity_id=activity_id,
++                    stage=stage, kind="music", title=title, shareable=bool(metadata.get("complete")),
++                )
++            except (OSError, ValueError, RuntimeError):
++                pass
++            return
++        if stage == "ended":
++            self.activity(stage, activity_id, user_id)
++        else:
++            self.activity(stage, activity_id, user_id, song, **metadata)
+ 
+     def activity(self, stage, activity_id, user_id, song=None, **metadata):
+         api = self.api()
+--- a/astrbot_plugin_netease_browser/music/service.py
++++ b/astrbot_plugin_netease_browser/music/service.py
+@@ -480,15 +480,22 @@
+         # A limit on standalone listening must not silently stop a long track
+         # while both people are still listening in the same room.
+         seconds = remaining if origin == "together" else min(remaining, self.cfg["max_listen_seconds"])
++        async def report(stage, song=None, **kwargs):
++            callback = getattr(type(self.companion), "report", None)
++            if callable(callback):
++                await self.companion.report(stage, aid, user_id, song, **kwargs)
++            elif song and stage != "ended":
++                self.companion.activity(stage, aid, user_id, song, **kwargs)
++            else:
++                self.companion.activity(stage, aid, user_id)
++
+         result = None
+         try:
+-            self.companion.activity("started", aid, user_id, song, played_seconds=0)
++            await report("started", song, played_seconds=0)
+ 
+             async def progress(value):
+                 self.current["played_seconds"] = round(offset + value, 1)
+-                self.companion.activity(
+-                    "updated", aid, user_id, song, played_seconds=value
+-                )
++                await report("updated", song, played_seconds=value)
+ 
+             result = await self.player.play(url, seconds, progress, offset=offset)
+             # Reaching the configured segment limit is not finishing the song.
+@@ -526,7 +533,7 @@
+         finally:
+             self.current = None
+             try:
+-                self.companion.activity("ended", aid, user_id)
++                await report("ended", song, complete=bool(result and result.get("complete")))
+             except Exception:
+                 pass
+ 
